@@ -56,22 +56,27 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 API = "/v2"
 
 
 class ApiError(Exception):
     def __init__(self, status: int, message: str, details: Any = None):
-        super().__init__(f"HTTP {status}: {message}")
+        super().__init__(status, message, details)
         self.status = status
+        self.message = message
         self.details = details
+
+    def __str__(self) -> str:
+        return f"HTTP {self.status}: {self.message}"
 
 
 class Client:
     def __init__(self, server: str, insecure: bool, dry_run: bool):
         self.server = server.rstrip("/")
         self.dry_run = dry_run
+        self._secrets: Set[str] = set()
         context = ssl._create_unverified_context() if insecure else None
         self.opener = urllib.request.build_opener(
             urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
@@ -95,11 +100,24 @@ class Client:
             path += "?" + urllib.parse.urlencode(
                 {k: v for k, v in params.items() if v is not None}
             )
+        if isinstance(body, dict) and body.get("password"):
+            self._secrets.add(body["password"])
         if self.dry_run and method != "GET":
-            print(f"  [dry-run] {method} {API}{path} {json.dumps(body or {})}")
+            shown = (
+                {**body, "password": "***"}
+                if isinstance(body, dict) and "password" in body
+                else body or {}
+            )
+            print(f"  [dry-run] {method} {API}{path} {json.dumps(shown)}")
             return {}
         data = json.dumps(body).encode() if body is not None else None
         return self._send(method, API + path, data, org=org)
+
+    def _redact(self, text: str) -> str:
+        # Validation errors echo the rejected input, passwords included.
+        for secret in self._secrets:
+            text = text.replace(secret, "***")
+        return text
 
     def _send(self, method, path, data, *, form=False, org=None):
         req = urllib.request.Request(self.server + path, data=data, method=method)
@@ -118,7 +136,11 @@ class Client:
                 payload = json.loads(raw)
             except ValueError:
                 payload = {"message": raw.decode(errors="replace")}
-            raise ApiError(e.code, payload.get("message", ""), payload.get("details"))
+            raise ApiError(
+                e.code,
+                self._redact(str(payload.get("message", ""))),
+                payload.get("details"),
+            )
         return json.loads(raw) if raw else None
 
     def list_all(self, path: str, **kwargs) -> List[Dict[str, Any]]:
