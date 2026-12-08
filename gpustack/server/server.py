@@ -53,6 +53,7 @@ from gpustack.config.config import Config
 from gpustack.schemas.config import GatewayModeEnum
 from gpustack.config import registration
 from gpustack.server.pd_mode_catalog import load_pd_modes
+from gpustack.server.gpu_allocations import GPUAllocationController
 from gpustack.server.controllers import (
     CacheServiceController,
     ModelController,
@@ -537,6 +538,9 @@ class Server:
 
         cache_service_controller = CacheServiceController(self._config)
         tasks.append(asyncio.create_task(cache_service_controller.start()))
+
+        gpu_allocation_controller = GPUAllocationController()
+        tasks.append(asyncio.create_task(gpu_allocation_controller.start()))
 
         logger.debug("Controllers started.")
         return tasks

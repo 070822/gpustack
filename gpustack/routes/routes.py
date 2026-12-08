@@ -15,6 +15,7 @@ from gpustack.routes import (
     debug,
     draft_models,
     gpu_devices,
+    gpu_allocations,
     gpu_instance_ssh_public_keys,
     gpu_instance_templates,
     inference_backend,
@@ -440,6 +441,11 @@ tenant_routers = model_routers + [
 # Platform-only routers — admin can manage globally; non-admin gets 403.
 admin_routers = [
     {"router": users.router, "prefix": "/users", "tags": ["Users"]},
+    {
+        "router": gpu_allocations.router,
+        "prefix": "/gpu-allocations",
+        "tags": ["GPU Allocations"],
+    },
     {
         "router": organizations.router,
         "prefix": "/organizations",
