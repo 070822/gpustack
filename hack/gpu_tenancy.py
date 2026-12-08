@@ -21,9 +21,11 @@ Plan, YAML::
           - username: bob
         gpus: [gpu-node-1:cuda:0, gpu-node-1:cuda:1]
         workers: [npu-node-1]    # every card of these workers
+        whole_card: true         # false: allocate single dies of multi-die cards
 
 or CSV, one row per owner (``gpus`` and ``workers`` are ``;``-separated and
-may be given on any row of the Organization)::
+may be given on any row of the Organization; an optional ``whole_card``
+column takes true/false)::
 
     org,display_name,username,full_name,password,gpus,workers
     team-01,Team 1,alice,Alice,,gpu-node-1:cuda:0;gpu-node-1:cuda:1,
@@ -134,6 +136,12 @@ class Client:
 # --- plan ---------------------------------------------------------------
 
 
+def _flag(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() not in ("false", "no", "0", "")
+    return bool(value)
+
+
 def _split(value: Optional[str]) -> List[str]:
     return [v.strip() for v in (value or "").split(";") if v.strip()]
 
@@ -151,6 +159,8 @@ def load_plan(path: str) -> Dict[str, Any]:
                 )
                 if row.get("display_name"):
                     org["display_name"] = row["display_name"].strip()
+                if (row.get("whole_card") or "").strip():
+                    org["whole_card"] = row["whole_card"].strip()
                 if (row.get("username") or "").strip():
                     org["owners"].append(
                         {
@@ -299,6 +309,7 @@ def _allocation_item(
         "cluster_id": cluster["id"],
         "gpu_ids": gpu_ids,
         "worker_ids": [workers[w]["id"] for w in worker_names],
+        "whole_card": _flag(spec.get("whole_card", True)),
     }
 
 

@@ -6,10 +6,10 @@ Organizations can deploy onto the same node while each only ever gets the
 cards granted to it. See :mod:`gpustack.policies.gpu_allocation` for the
 placement rule.
 
-One row exists per *logical* device the worker reports. An allocation is
-made per physical card, though: devices that share a card (the two dies of an
-Ascend 910C, the MIG slices of one NVIDIA card) are always granted and
-reclaimed together, so every row of one card carries the same principal.
+One row exists per *logical* device the worker reports. By default devices
+that share a physical card (the two dies of an Ascend 910C) are granted and
+reclaimed together; a request can opt out to split a card between
+Organizations, since each die runs models on its own.
 
 A device is identified by ``device_key`` (its UUID, or the card/chip address
 when the runtime reports no UUID) rather than by its logical index, which a
@@ -137,9 +137,13 @@ class GPUAllocationTarget(BaseModel):
     """Which cards a request is about.
 
     ``gpu_ids`` name devices as ``/gpu-devices`` lists them
-    (``<worker_name>:<type>:<index>``); naming one die of a multi-die card
-    selects the whole card. ``worker_ids`` select every card a worker
-    currently reports.
+    (``<worker_name>:<type>:<index>``). ``worker_ids`` select every device a
+    worker currently reports.
+
+    ``whole_card`` (the default) allocates devices that share a physical card
+    together, so naming one die of an Ascend 910C selects both. Turn it off to
+    allocate single dies: each die runs models on its own, so one card can
+    then be split between two Organizations.
     ``cluster_id`` disambiguates worker names shared by several clusters
     and, when given, requires every named worker to belong to it.
     """
@@ -147,6 +151,7 @@ class GPUAllocationTarget(BaseModel):
     cluster_id: Optional[int] = None
     gpu_ids: List[str] = PydanticField(default_factory=list)
     worker_ids: List[int] = PydanticField(default_factory=list)
+    whole_card: bool = True
 
     @model_validator(mode="after")
     def _require_target(self):
@@ -174,6 +179,8 @@ class GPUAllocationReclaim(BaseModel):
     ``organization_id`` alone reclaims everything granted to that
     Organization. ``force`` deletes the model instances still holding a
     reclaimed card instead of refusing.
+    ``whole_card`` (the default) returns every die of a selected card; turn it
+    off to reclaim single dies.
     """
 
     cluster_id: Optional[int] = None
@@ -181,6 +188,7 @@ class GPUAllocationReclaim(BaseModel):
     worker_ids: List[int] = PydanticField(default_factory=list)
     organization_id: Optional[int] = None
     force: bool = False
+    whole_card: bool = True
 
     @model_validator(mode="after")
     def _require_target(self):

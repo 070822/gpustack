@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -133,11 +133,32 @@ async def _lock_workers(
     return found
 
 
+def _units_of(worker: Worker, whole_card: bool) -> Dict[Tuple[str, Any], _Card]:
+    """The units a worker's devices are allocated in: cards, or single devices."""
+    if whole_card:
+        return dict(_cards_of(worker))
+    return {
+        ((gpu.type or ""), device_key(gpu)): _Card(worker=worker, devices=[gpu])
+        for gpu in _worker_devices(worker)
+    }
+
+
+def _unit_key(gpu: GPUDeviceStatus, whole_card: bool) -> Tuple[str, Any]:
+    return card_key(gpu) if whole_card else ((gpu.type or ""), device_key(gpu))
+
+
 def _select_cards(
-    workers: Dict[int, Worker], gpu_ids: Iterable[str], worker_ids: Iterable[int]
+    workers: Dict[int, Worker],
+    gpu_ids: Iterable[str],
+    worker_ids: Iterable[int],
+    whole_card: bool = True,
 ) -> List[_Card]:
-    """Cards named by ``gpu_ids`` (expanded to whole cards) or ``worker_ids``."""
-    selected: Dict[Tuple[int, str, int], _Card] = {}
+    """Units named by ``gpu_ids`` or ``worker_ids``.
+
+    With ``whole_card`` a named device stands for its whole card (both dies
+    of an Ascend 910C); without it each device is its own unit.
+    """
+    selected: Dict[Tuple[int, str, Any], _Card] = {}
     by_name = {w.name: w for w in workers.values()}
     for gpu_id in gpu_ids:
         _, parsed = parse_gpu_id(gpu_id)
@@ -153,11 +174,11 @@ def _select_cards(
         )
         if gpu is None:
             raise NotFoundException(message=f"GPU {gpu_id} not found")
-        key = card_key(gpu)
-        selected[(worker.id, *key)] = _cards_of(worker)[key]
+        key = _unit_key(gpu, whole_card)
+        selected[(worker.id, *key)] = _units_of(worker, whole_card)[key]
     for worker_id in worker_ids:
         worker = workers[worker_id]
-        cards = _cards_of(worker)
+        cards = _units_of(worker, whole_card)
         if not cards:
             raise BadRequestException(message=f"Worker {worker.name} reports no GPUs")
         for key, card in cards.items():
@@ -227,19 +248,20 @@ def _raise_conflicts(conflicts: List[GPUAllocationConflict], action: str) -> Non
     )
 
 
-def _ascend_warnings(npu_cards: Dict[str, Set[int]]) -> List[str]:
+def _ascend_warnings(npu_devices: Dict[str, Set[str]]) -> List[str]:
     """Flag workers where an Org ends up holding a non-power-of-two NPU count.
 
-    Ascend tensor parallelism generally runs on 1, 2, 4, 8 or 16 cards, so
-    such a share strands cards. A warning, not a refusal: single-card
-    deployments are unaffected.
+    Ascend tensor parallelism runs on 1, 2, 4, 8 or 16 devices (a 910C die
+    is one device), so such a share leaves devices that no single tensor-
+    parallel deployment can use together. A warning, not a refusal: smaller
+    deployments use them fine.
     """
     warnings = []
-    for worker_name, cards in sorted(npu_cards.items()):
-        count = len(cards)
+    for worker_name, devices in sorted(npu_devices.items()):
+        count = len(devices)
         if count and count & (count - 1):
             warnings.append(
-                f"The organization holds {count} NPU cards on worker {worker_name}; "
+                f"The organization holds {count} NPU devices on worker {worker_name}; "
                 "Ascend tensor parallelism usually needs a power of two"
             )
     return warnings
@@ -272,7 +294,9 @@ async def _plan_assign(
     workers = await _lock_workers(
         session, request.cluster_id, request.gpu_ids, request.worker_ids
     )
-    cards = _select_cards(workers, request.gpu_ids, request.worker_ids)
+    cards = _select_cards(
+        workers, request.gpu_ids, request.worker_ids, request.whole_card
+    )
     cluster_ids = {c.worker.cluster_id for c in cards}
     clusters = await Cluster.all_by_ids(session, sorted(cluster_ids))
     owned = [c.name for c in clusters if c.owner_principal_id == org.id]
@@ -287,13 +311,14 @@ async def _plan_assign(
     existing = await _allocations_of_workers(session, workers.keys())
     instances = await _instances_on(session, cluster_ids)
     plan = _AssignPlan()
-    npu_cards: Dict[str, Set[int]] = defaultdict(set)
+    npu_devices: Dict[str, Set[str]] = defaultdict(set)
     for row in existing.values():
         if row.principal_id == org.id and row.gpu_type == "cann":
-            npu_cards[workers[row.worker_id].name].add(row.device_index)
+            npu_devices[workers[row.worker_id].name].add(row.device_key)
     for card in cards:
-        if card.devices[0].type == "cann":
-            npu_cards[card.worker.name].add(card.devices[0].device_index)
+        for gpu in card.devices:
+            if gpu.type == "cann":
+                npu_devices[card.worker.name].add(device_key(gpu))
         idents = [
             (card.worker.id, gpu.type or "", device_key(gpu)) for gpu in card.devices
         ]
@@ -352,7 +377,7 @@ async def _plan_assign(
                     granted_by=granted_by,
                 )
             )
-    plan.warnings = _ascend_warnings(npu_cards)
+    plan.warnings = _ascend_warnings(npu_devices)
     return plan
 
 
@@ -468,8 +493,8 @@ async def _reclaim_selection(
             for k, v in selected.items()
             if v.principal_id == request.organization_id
         }
-    # A card goes back whole: every die of a selected card is selected.
-    for row in list(selected.values()):
+    # With whole_card, a card goes back whole: every die of a selected card.
+    for row in list(selected.values()) if request.whole_card else []:
         for sibling in existing.values():
             if (
                 sibling.worker_id == row.worker_id

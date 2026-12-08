@@ -161,7 +161,9 @@ async def _owners(session) -> dict:
     return {(r.worker_id, r.gpu_index): r.principal_id for r in rows}
 
 
-async def _assign(session, org, gpu_ids=(), worker_ids=(), force=False):
+async def _assign(
+    session, org, gpu_ids=(), worker_ids=(), force=False, whole_card=True
+):
     return await service.assign(
         session,
         GPUAllocationAssign(
@@ -169,6 +171,7 @@ async def _assign(session, org, gpu_ids=(), worker_ids=(), force=False):
             gpu_ids=list(gpu_ids),
             worker_ids=list(worker_ids),
             force=force,
+            whole_card=whole_card,
         ),
         granted_by=ADMIN,
     )
@@ -199,7 +202,8 @@ async def test_odd_npu_share_warns(session, instances):
         session, ORG_A, ["npu-1:cann:0", "npu-1:cann:2", "npu-1:cann:4"]
     )
     assert result.allocated == 6
-    assert any("3 NPU cards" in w for w in result.warnings)
+    # Three 910C cards are six devices: no tensor-parallel size uses them all.
+    assert any("6 NPU devices" in w for w in result.warnings)
 
 
 @pytest.mark.asyncio
@@ -387,3 +391,29 @@ async def test_summary_counts_cards_and_usage(session, instances):
     assert item.allocated_devices == 2 + 8
     assert item.in_use_devices == 1
     assert item.model_instances == 1
+
+
+@pytest.mark.asyncio
+async def test_dies_of_one_910c_can_go_to_two_orgs(session, instances):
+    """Each die runs models on its own, so splitting a card is allowed on
+    request; the default keeps the card together."""
+    a = await _assign(session, ORG_A, ["npu-1:cann:0"], whole_card=False)
+    b = await _assign(session, ORG_B, ["npu-1:cann:1"], whole_card=False)
+    assert (a.allocated, b.allocated) == (1, 1)
+    assert await _owners(session) == {(2, 0): ORG_A, (2, 1): ORG_B}
+    # A single die is a power-of-two share; no warning.
+    assert a.warnings == []
+
+    # Asking for the whole card now collides with the other Org's die.
+    with pytest.raises(ConflictException):
+        await _assign(session, ORG_A, ["npu-1:cann:0"])
+
+
+@pytest.mark.asyncio
+async def test_reclaiming_one_die_only_when_asked(session, instances):
+    await _assign(session, ORG_A, ["npu-1:cann:0"])
+    result = await service.reclaim(
+        session, GPUAllocationReclaim(gpu_ids=["npu-1:cann:1"], whole_card=False)
+    )
+    assert result.reclaimed == 1
+    assert await _owners(session) == {(2, 0): ORG_A}

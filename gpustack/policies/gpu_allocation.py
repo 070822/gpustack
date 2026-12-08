@@ -54,7 +54,8 @@ def device_key(gpu: GPUDeviceInfo) -> str:
 def card_key(gpu: GPUDeviceInfo) -> Tuple[str, int]:
     """Identity of the physical card a logical device sits on, per worker.
 
-    Devices sharing it — the two dies of an Ascend 910C — are allocated as one.
+    Devices sharing it — the two dies of an Ascend 910C — are allocated
+    together unless a request asks for single devices.
     """
     card = gpu.device_index if gpu.device_index is not None else gpu.index
     return (gpu.type or "", card if card is not None else -1)
