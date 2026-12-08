@@ -104,6 +104,10 @@ class TenantContext:
     # allocated cards and the workers carrying them are; see
     # ``gpustack.policies.gpu_allocation``.
     gpu_allocation_cluster_ids: Set[int] = field(default_factory=set)
+    # Organizations holding GPU allocations on ``scoped_cluster_id``. Their
+    # workloads run on this cluster's workers, so the cluster's service
+    # accounts read and report on those rows as on the owner's own.
+    scoped_cluster_guest_ids: Set[int] = field(default_factory=set)
 
     @property
     def has_org_context(self) -> bool:
@@ -275,6 +279,27 @@ async def _gpu_allocation_clusters(
     return set((await session.exec(stmt)).all())
 
 
+async def load_gpu_allocation_holders(
+    cluster_id: int, session: Optional[AsyncSession] = None
+) -> Set[int]:
+    """Principals holding GPU allocations on ``cluster_id``.
+
+    Args:
+        cluster_id: The cluster.
+        session: An open session; a short-lived one is used when omitted.
+
+    Returns:
+        The holders' principal ids.
+    """
+    stmt = (
+        select(GPUAllocation.principal_id)
+        .where(GPUAllocation.cluster_id == cluster_id)
+        .distinct()
+    )
+    async with _optional_session(session) as session:
+        return set((await session.exec(stmt)).all())
+
+
 def _resolve_requested_principal_id(
     request: Request,
     user: Principal,
@@ -432,6 +457,11 @@ async def resolve_tenant_context(
             scoped_cluster_owner_id = user.cluster.owner_principal_id
         if scoped_cluster_id is None and not is_server_token_principal(user):
             raise ForbiddenException(message="System principal has no cluster scope")
+    scoped_cluster_guest_ids: Set[int] = set()
+    if scoped_cluster_id is not None:
+        scoped_cluster_guest_ids = await load_gpu_allocation_holders(
+            scoped_cluster_id, session
+        )
 
     ctx = TenantContext(
         user=user,
@@ -443,6 +473,7 @@ async def resolve_tenant_context(
         current_is_personal_scope=current_is_personal_scope,
         scoped_cluster_id=scoped_cluster_id,
         scoped_cluster_owner_id=scoped_cluster_owner_id,
+        scoped_cluster_guest_ids=scoped_cluster_guest_ids,
         gpu_allocation_cluster_ids=gpu_allocation_cluster_ids,
     )
     request.state.tenant_context = ctx
@@ -507,13 +538,19 @@ def scoped_cluster_row_visible(ctx: TenantContext, resource: Any) -> bool:
 
     Missing scope or binding fields cannot establish access. Global catalogs
     and parent-owned resources must supply their own visibility policy.
+
+    The owner is the cluster's owner or an organization holding GPU
+    allocations on it, whose workloads this cluster runs.
     """
-    return (
-        ctx.scoped_cluster_id is not None
-        and ctx.scoped_cluster_owner_id is not None
-        and getattr(resource, "cluster_id", _UNSET) == ctx.scoped_cluster_id
-        and getattr(resource, "owner_principal_id", _UNSET)
-        == ctx.scoped_cluster_owner_id
+    if (
+        ctx.scoped_cluster_id is None
+        or ctx.scoped_cluster_owner_id is None
+        or getattr(resource, "cluster_id", _UNSET) != ctx.scoped_cluster_id
+    ):
+        return False
+    owner = getattr(resource, "owner_principal_id", _UNSET)
+    return owner == ctx.scoped_cluster_owner_id or (
+        owner in getattr(ctx, "scoped_cluster_guest_ids", ())
     )
 
 
@@ -527,9 +564,16 @@ def _scoped_cluster_conditions(ctx: TenantContext, model: Any) -> List[Any]:
         or not hasattr(model, "owner_principal_id")
     ):
         return [false()]
+    owners = {ctx.scoped_cluster_owner_id} | set(
+        getattr(ctx, "scoped_cluster_guest_ids", ())
+    )
     return [
         model.cluster_id == ctx.scoped_cluster_id,
-        model.owner_principal_id == ctx.scoped_cluster_owner_id,
+        (
+            model.owner_principal_id == ctx.scoped_cluster_owner_id
+            if len(owners) == 1
+            else model.owner_principal_id.in_(sorted(owners))
+        ),
     ]
 
 

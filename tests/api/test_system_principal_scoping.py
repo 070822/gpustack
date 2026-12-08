@@ -68,10 +68,14 @@ def test_cluster_scoped_system_detection():
         ({"cluster_id": 3}, False),
         ({"owner_principal_id": 42}, False),
         ({}, False),
+        # An organization holding GPU allocations on the cluster.
+        ({"cluster_id": 3, "owner_principal_id": 77}, True),
+        ({"cluster_id": 4, "owner_principal_id": 77}, False),
     ],
 )
 def test_scoped_cluster_row_visible(fields, expected):
     ctx = _system_ctx(cluster_id=3)
+    ctx.scoped_cluster_guest_ids = {77}
     resource = SimpleNamespace(**fields)
     assert scoped_cluster_row_visible(ctx, resource) is expected
     if expected:
@@ -96,6 +100,12 @@ def test_tenant_list_conditions_scopes_cluster_bound_system():
     assert len(scoped) == 2
     assert scoped[0].compare(Model.cluster_id == 3)
     assert scoped[1].compare(Model.owner_principal_id == 42)
+
+    # Organizations holding GPU allocations on the cluster join the owner.
+    ctx = _system_ctx(cluster_id=3)
+    ctx.scoped_cluster_guest_ids = {77}
+    scoped = tenant_list_conditions(ctx, Model)
+    assert scoped[1].compare(Model.owner_principal_id.in_([42, 77]))
 
     # Legacy SYSTEM principal keeps the full bypass.
     assert tenant_list_conditions(_system_ctx(), Model) == []

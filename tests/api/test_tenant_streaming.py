@@ -194,3 +194,69 @@ async def test_replay_failure_cleans_up(monkeypatch, ctx, cancelled):
         assert [frame async for frame in stream] == []
     cached.assert_awaited_once()
     assert not bus.subscribers
+
+
+def _cluster_system_ctx(guests=()):
+    return TenantContext(
+        user=SimpleNamespace(kind=PrincipalType.SYSTEM),
+        is_platform_admin=False,
+        current_principal_id=None,
+        org_role=None,
+        scoped_cluster_id=3,
+        scoped_cluster_owner_id=42,
+        scoped_cluster_guest_ids=set(guests),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_visibility", [False, True])
+async def test_cluster_stream_follows_new_gpu_allocations(
+    monkeypatch, async_visibility
+):
+    """A worker's open stream starts delivering an organization's rows once
+    the organization holds cards on its cluster, and keeps delivering them."""
+    from gpustack.api import streaming
+    from gpustack.api.tenant import tenant_stream_filter
+    from gpustack.schemas.models import Model
+
+    holders = set()
+    reads = []
+
+    async def fake_holders(cluster_id, session=None):
+        reads.append(cluster_id)
+        return set(holders)
+
+    monkeypatch.setattr("gpustack.api.tenant.load_gpu_allocation_holders", fake_holders)
+
+    ctx = _cluster_system_ctx()
+    base = tenant_stream_filter(ctx, Model)
+
+    def visibility(row):
+        if not async_visibility:
+            return base(row)
+
+        async def later():
+            return base(row)
+
+        return later()
+
+    matches = streaming._with_live_cluster_guests(ctx, visibility)
+
+    async def check(row):
+        result = matches(row)
+        return await result if asyncio.iscoroutine(result) else result
+
+    own = SimpleNamespace(cluster_id=3, owner_principal_id=42)
+    guest = SimpleNamespace(cluster_id=3, owner_principal_id=77)
+    elsewhere = SimpleNamespace(cluster_id=4, owner_principal_id=77)
+
+    assert await check(own) and reads == []
+    assert not await check(guest)
+    holders.add(77)
+    assert await check(guest)
+    # Rows on other clusters never trigger a read.
+    reads.clear()
+    assert not await check(elsewhere) and reads == []
+    # A reclaim does not hide the organization's later removals.
+    holders.clear()
+    assert await check(guest) and reads == []

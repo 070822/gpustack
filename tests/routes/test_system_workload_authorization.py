@@ -1,5 +1,7 @@
 """Runtime API admission does not grant access to another Org's workloads."""
 
+import asyncio
+import inspect
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -198,7 +200,13 @@ def test_instance_list_and_watch_apply_the_same_system_scope(workload_api, monke
         assert [row["id"] for row in response.json()["items"]] == [1]
         response = client.get("/v2/model-instances?watch=true")
         assert response.status_code == 200, response.text
-    assert [row.id for row in rows if captured["filter"](row)] == [1]
+
+    def visible(row):
+        # The stream awaits a filter result that is awaitable.
+        result = captured["filter"](row)
+        return asyncio.run(result) if inspect.isawaitable(result) else result
+
+    assert [row.id for row in rows if visible(row)] == [1]
 
 
 @pytest.mark.parametrize('endpoint', ['workload-report', 'stop-confirmation'])
