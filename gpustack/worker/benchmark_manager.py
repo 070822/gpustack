@@ -297,7 +297,10 @@ class BenchmarkManager:
             if benchmark.id not in [b.id for b in self._benchmark_queue]:
                 self._benchmark_queue.append(benchmark)
 
-                patch_dict = {"state": BenchmarkStateEnum.QUEUED}
+                patch_dict = {
+                    "state": BenchmarkStateEnum.QUEUED,
+                    "state_message": self._queued_message(),
+                }
                 if not await self._update_benchmark_state(benchmark.id, **patch_dict):
                     # Deleted between the PENDING event and this patch. Mark it
                     # canceled rather than popping it here: the queue is a deque
@@ -313,6 +316,25 @@ class BenchmarkManager:
                 logger.info(
                     f"Enqueued benchmark {benchmark.name}(id={benchmark.id}) and set to QUEUED."
                 )
+
+    def _queued_message(self) -> str:
+        """Why a queued benchmark waits, naming no other run.
+
+        Benchmarks run one at a time per worker, and the worker may host
+        several organizations' instances, so the message gives a position
+        rather than the benchmarks ahead of it. Call under ``_queue_lock``,
+        after the benchmark was appended.
+        """
+        ahead = len(self._benchmark_queue) - 1
+        if self._active_benchmark_id is not None:
+            ahead += 1
+        if ahead <= 0:
+            return ""
+        return (
+            f"Waiting for {ahead} other benchmark"
+            f"{'' if ahead == 1 else 's'} on this worker to finish; "
+            "benchmarks run one at a time per worker."
+        )
 
     async def _benchmark_queue_worker(self):
         """
@@ -397,6 +419,7 @@ class BenchmarkManager:
             patch_dict = {
                 "state": BenchmarkStateEnum.RUNNING,
                 "pid": process.pid,
+                "state_message": "",
             }
             if not await self._update_benchmark_state(benchmark.id, **patch_dict):
                 # Deleted while we were starting it. Tear it down here and now:

@@ -3455,3 +3455,41 @@ class TestADeletedRowDoesNotBlockTheQueue:
         asyncio.run(mgr._enqueue_benchmark(benchmark))
 
         assert 258 in mgr._canceled_ids
+
+    @pytest.mark.parametrize(
+        "active, queued_before, expected",
+        [
+            (None, 0, ""),
+            (1, 0, "Waiting for 1 other benchmark on this worker to finish"),
+            (1, 2, "Waiting for 3 other benchmarks on this worker to finish"),
+        ],
+    )
+    def test_queued_message_gives_a_position_not_other_runs(
+        self, active, queued_before, expected
+    ):
+        """A worker may host several organizations' instances: a queued
+        benchmark is told how many runs are ahead, never which."""
+        import asyncio
+
+        mgr = self._mgr()
+        mgr._benchmark_queue = deque(
+            SimpleNamespace(id=900 + i, name=f"secret-{i}", namespace=None)
+            for i in range(queued_before)
+        )
+        mgr._queue_lock = asyncio.Lock()
+        mgr._active_benchmark_id = active
+        patches = []
+
+        async def _record(_id, **kw):
+            patches.append(kw)
+            return True
+
+        mgr._update_benchmark_state = _record
+
+        benchmark = SimpleNamespace(id=300, name="b300", namespace=None)
+        asyncio.run(mgr._enqueue_benchmark(benchmark))
+
+        [patch] = patches
+        assert patch["state"] == "queued"
+        assert patch["state_message"].startswith(expected)
+        assert "secret" not in patch["state_message"]
