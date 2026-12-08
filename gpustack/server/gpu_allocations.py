@@ -34,7 +34,10 @@ from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.gpu_allocations import (
     GPUAllocation,
     GPUAllocationAssign,
+    NOTICE_NPU_NOT_POWER_OF_TWO,
     GPUAllocationConflict,
+    GPUAllocationConflictCode,
+    GPUAllocationNotice,
     GPUAllocationPublic,
     GPUAllocationReclaim,
     GPUAllocationResult,
@@ -248,7 +251,9 @@ def _raise_conflicts(conflicts: List[GPUAllocationConflict], action: str) -> Non
     )
 
 
-def _ascend_warnings(npu_devices: Dict[str, Set[str]]) -> List[str]:
+def _ascend_warnings(
+    npu_devices: Dict[str, Set[str]], organization_id: int
+) -> List[GPUAllocationNotice]:
     """Flag workers where an Org ends up holding a non-power-of-two NPU count.
 
     Ascend tensor parallelism runs on 1, 2, 4, 8 or 16 devices (a 910C die
@@ -256,15 +261,27 @@ def _ascend_warnings(npu_devices: Dict[str, Set[str]]) -> List[str]:
     parallel deployment can use together. A warning, not a refusal: smaller
     deployments use them fine.
     """
-    warnings = []
+    notices = []
     for worker_name, devices in sorted(npu_devices.items()):
         count = len(devices)
         if count and count & (count - 1):
-            warnings.append(
-                f"The organization holds {count} NPU devices on worker {worker_name}; "
-                "Ascend tensor parallelism usually needs a power of two"
+            notices.append(
+                GPUAllocationNotice(
+                    code=NOTICE_NPU_NOT_POWER_OF_TWO,
+                    organization_id=organization_id,
+                    worker_name=worker_name,
+                    devices=count,
+                )
             )
-    return warnings
+    return notices
+
+
+def _notice_text(notice: GPUAllocationNotice) -> str:
+    return (
+        f"The organization holds {notice.devices} NPU devices on worker "
+        f"{notice.worker_name}; Ascend tensor parallelism usually needs a "
+        "power of two"
+    )
 
 
 @dataclass
@@ -273,7 +290,7 @@ class _AssignPlan:
     doomed: Dict[int, ModelInstance] = field(default_factory=dict)
     unchanged: int = 0
     conflicts: List[GPUAllocationConflict] = field(default_factory=list)
-    warnings: List[str] = field(default_factory=list)
+    notices: List[GPUAllocationNotice] = field(default_factory=list)
 
 
 async def _plan_assign(
@@ -336,6 +353,7 @@ async def _plan_assign(
             plan.conflicts.append(
                 GPUAllocationConflict(
                     gpu_id=card.label,
+                    code=GPUAllocationConflictCode.ALLOCATED_TO_OTHER_ORG,
                     reason=f"allocated to organization {taken}; reclaim it first",
                     organization_id=taken,
                 )
@@ -350,6 +368,7 @@ async def _plan_assign(
             plan.conflicts.append(
                 GPUAllocationConflict(
                     gpu_id=card.label,
+                    code=GPUAllocationConflictCode.IN_USE_BY_OTHER_OWNER,
                     reason="in use by model instances of another owner",
                     organization_id=foreign[0].owner_principal_id,
                     model_instance_ids=sorted(mi.id for mi in foreign),
@@ -377,7 +396,7 @@ async def _plan_assign(
                     granted_by=granted_by,
                 )
             )
-    plan.warnings = _ascend_warnings(npu_devices)
+    plan.notices = _ascend_warnings(npu_devices, org.id)
     return plan
 
 
@@ -407,7 +426,8 @@ async def assign_batch(
             doomed.update(plan.doomed)
             conflicts.extend(plan.conflicts)
             result.unchanged += plan.unchanged
-            result.warnings.extend(plan.warnings)
+            result.notices.extend(plan.notices)
+            result.warnings.extend(_notice_text(n) for n in plan.notices)
         _raise_conflicts(conflicts, "allocate")
         for row in rows:
             session.add(row)
@@ -531,6 +551,7 @@ async def reclaim(
                 conflicts.append(
                     GPUAllocationConflict(
                         gpu_id=_row_label(worker, rows[0]),
+                        code=GPUAllocationConflictCode.IN_USE,
                         reason="in use by model instances; use force to delete them",
                         organization_id=rows[0].principal_id,
                         model_instance_ids=sorted(mi.id for mi in holders),

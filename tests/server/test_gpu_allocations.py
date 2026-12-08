@@ -204,6 +204,9 @@ async def test_odd_npu_share_warns(session, instances):
     assert result.allocated == 6
     # Three 910C cards are six devices: no tensor-parallel size uses them all.
     assert any("6 NPU devices" in w for w in result.warnings)
+    assert [(n.code, n.worker_name, n.devices) for n in result.notices] == [
+        ("npu_not_power_of_two", "npu-1", 6)
+    ]
 
 
 @pytest.mark.asyncio
@@ -215,6 +218,7 @@ async def test_card_of_another_org_is_a_conflict_and_nothing_is_written(
         await _assign(session, ORG_B, ["gpu-1:cuda:0", "gpu-1:cuda:1"])
     conflicts = err.value.details["conflicts"]
     assert [c["gpu_id"] for c in conflicts] == ["gpu-1:cuda:0"]
+    assert [c["code"] for c in conflicts] == ["allocated_to_other_org"]
     assert conflicts[0]["organization_id"] == ORG_A
     # All-or-nothing: the free card in the same request was not granted.
     assert await _owners(session) == {(1, 0): ORG_A}
@@ -256,6 +260,7 @@ async def test_card_busy_with_another_owner_needs_force(session, instances):
     with pytest.raises(ConflictException) as err:
         await _assign(session, ORG_A, ["gpu-1:cuda:1"])
     assert err.value.details["conflicts"][0]["model_instance_ids"] == [7]
+    assert err.value.details["conflicts"][0]["code"] == "in_use_by_other_owner"
     assert await _owners(session) == {}
 
     result = await _assign(session, ORG_A, ["gpu-1:cuda:1"], force=True)
@@ -309,6 +314,7 @@ async def test_reclaim_refuses_cards_in_use_until_forced(session, instances):
     with pytest.raises(ConflictException) as err:
         await service.reclaim(session, GPUAllocationReclaim(gpu_ids=["gpu-1:cuda:1"]))
     assert err.value.details["conflicts"][0]["model_instance_ids"] == [8]
+    assert err.value.details["conflicts"][0]["code"] == "in_use"
     assert len(await _owners(session)) == 2
 
     result = await service.reclaim(

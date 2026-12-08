@@ -197,11 +197,32 @@ class GPUAllocationReclaim(BaseModel):
         return self
 
 
+class GPUAllocationConflictCode:
+    """Stable identifiers clients translate; ``reason`` is the English text."""
+
+    ALLOCATED_TO_OTHER_ORG = "allocated_to_other_org"
+    IN_USE_BY_OTHER_OWNER = "in_use_by_other_owner"
+    IN_USE = "in_use"
+
+
 class GPUAllocationConflict(BaseModel):
     gpu_id: str
+    code: str
     reason: str
     organization_id: Optional[int] = None
     model_instance_ids: List[int] = PydanticField(default_factory=list)
+
+
+NOTICE_NPU_NOT_POWER_OF_TWO = "npu_not_power_of_two"
+
+
+class GPUAllocationNotice(BaseModel):
+    """A structured warning, so clients can render it in their own language."""
+
+    code: str
+    organization_id: Optional[int] = None
+    worker_name: Optional[str] = None
+    devices: Optional[int] = None
 
 
 class GPUAllocationResult(BaseModel):
@@ -209,7 +230,9 @@ class GPUAllocationResult(BaseModel):
     reclaimed: int = 0
     unchanged: int = 0
     deleted_model_instance_ids: List[int] = PydanticField(default_factory=list)
+    # English text of ``notices``, one line each.
     warnings: List[str] = PydanticField(default_factory=list)
+    notices: List[GPUAllocationNotice] = PydanticField(default_factory=list)
 
 
 class GPUAllocationSummaryItem(BaseModel):
