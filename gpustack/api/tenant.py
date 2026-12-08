@@ -45,6 +45,7 @@ from gpustack.api.exceptions import (
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.cluster_access import ClusterAccess
 from gpustack.schemas.clusters import Cluster
+from gpustack.schemas.gpu_allocations import GPUAllocation
 from gpustack.schemas.principals import (
     OrgRole,
     Principal,
@@ -98,6 +99,11 @@ class TenantContext:
     # secret), which keeps the full bypass.
     scoped_cluster_id: Optional[int] = None
     scoped_cluster_owner_id: Optional[int] = None
+    # Clusters on which ``current_principal_id`` holds GPU allocations. Such
+    # a cluster is visible to the Org and deployable onto, but only its
+    # allocated cards and the workers carrying them are; see
+    # ``gpustack.policies.gpu_allocation``.
+    gpu_allocation_cluster_ids: Set[int] = field(default_factory=set)
 
     @property
     def has_org_context(self) -> bool:
@@ -253,6 +259,22 @@ async def _accessible_clusters(
     return cluster_ids, owner_ids
 
 
+async def _gpu_allocation_clusters(
+    session: AsyncSession, principal_id: int
+) -> Set[int]:
+    """Live clusters on which ``principal_id`` holds GPU allocations."""
+    stmt = (
+        select(GPUAllocation.cluster_id)
+        .join(Cluster, Cluster.id == GPUAllocation.cluster_id)
+        .where(
+            GPUAllocation.principal_id == principal_id,
+            Cluster.deleted_at.is_(None),
+        )
+        .distinct()
+    )
+    return set((await session.exec(stmt)).all())
+
+
 def _resolve_requested_principal_id(
     request: Request,
     user: Principal,
@@ -327,6 +349,7 @@ async def resolve_tenant_context(
     org_role: Optional[OrgRole] = None
     accessible_cluster_ids: Set[int] = set()
     accessible_cluster_owner_ids: Set[int] = set()
+    gpu_allocation_cluster_ids: Set[int] = set()
     current_is_personal_scope = False
 
     if current_principal_id is not None and user.kind != PrincipalType.SYSTEM:
@@ -389,6 +412,9 @@ async def resolve_tenant_context(
                     raise NotFoundException(
                         message=(f"Organization {current_principal_id} not found")
                     )
+                gpu_allocation_cluster_ids = await _gpu_allocation_clusters(
+                    session, current_principal_id
+                )
 
     # Resolve the cluster a SYSTEM service account belongs to. The
     # ``worker`` / ``cluster`` back-references are eager-loaded by
@@ -417,6 +443,7 @@ async def resolve_tenant_context(
         current_is_personal_scope=current_is_personal_scope,
         scoped_cluster_id=scoped_cluster_id,
         scoped_cluster_owner_id=scoped_cluster_owner_id,
+        gpu_allocation_cluster_ids=gpu_allocation_cluster_ids,
     )
     request.state.tenant_context = ctx
     return ctx
@@ -597,6 +624,8 @@ def cluster_visibility_conditions(
         or_clauses.append(model.owner_principal_id == ctx.current_principal_id)
     if ctx.accessible_cluster_ids:
         or_clauses.append(model.id.in_(ctx.accessible_cluster_ids))
+    if ctx.gpu_allocation_cluster_ids:
+        or_clauses.append(model.id.in_(ctx.gpu_allocation_cluster_ids))
 
     if not or_clauses:
         # No avenue to see anything; force an empty result rather than
@@ -629,6 +658,8 @@ def assert_cluster_visible(
     ):
         return
     if cluster.id in ctx.accessible_cluster_ids:
+        return
+    if cluster.id in ctx.gpu_allocation_cluster_ids:
         return
     raise NotFoundException(message=not_found_message)
 

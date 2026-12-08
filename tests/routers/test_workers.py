@@ -479,6 +479,8 @@ async def test_worker_list_batches_allocations_for_visible_workers(monkeypatch):
     monkeypatch.setattr(route.Worker, "paginated_by_query", query)
     conditions = ["tenant visibility"]
     monkeypatch.setattr(route, "tenant_list_conditions", lambda *args: conditions)
+    # The caller holds no GPU allocations.
+    monkeypatch.setattr(route, "allocation_view_applies", lambda ctx: False)
     allocations = AsyncMock(
         return_value={1: Allocated(ram=10, vram={}), 2: Allocated(ram=20, vram={})}
     )

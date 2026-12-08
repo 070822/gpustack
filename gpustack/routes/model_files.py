@@ -7,6 +7,13 @@ from sqlalchemy.orm import selectinload
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.streaming import tenant_streaming
+from gpustack.api.gpu_allocation_visibility import (
+    LiveAllocationView,
+    allocation_stream_filter,
+    allocation_view_applies,
+    load_allocation_view,
+    worker_list_conditions,
+)
 from gpustack.api.exceptions import (
     AlreadyExistsException,
     ConflictException,
@@ -105,16 +112,39 @@ async def get_model_files(
 ):
     fields = {"worker_id": worker_id} if worker_id else {}
 
+    # Model files on a worker carrying the Org's allocated cards are listed
+    # read-only: they are the platform's downloads the Org deploys from.
+    view = None
+    if allocation_view_applies(ctx):
+        async with async_session() as session:
+            view = await load_allocation_view(session, ctx)
+
     if params.watch:
         filter_func = (
             (lambda data: search_model_file_filter(data, search)) if search else None
         )
+        visibility_filter = None
+        if view is not None:
+            visibility_filter = allocation_stream_filter(
+                ctx,
+                ModelFile,
+                LiveAllocationView(ctx),
+                lambda v, model_file: v.model_file_visible(model_file),
+            )
         return StreamingResponse(
-            tenant_streaming(ModelFile, ctx, fields=fields, filter_func=filter_func),
+            tenant_streaming(
+                ModelFile,
+                ctx,
+                visibility_filter=visibility_filter,
+                fields=fields,
+                filter_func=filter_func,
+            ),
             media_type="text/event-stream",
         )
 
-    extra_conditions = list(tenant_list_conditions(ctx, ModelFile))
+    extra_conditions = list(
+        worker_list_conditions(tenant_list_conditions(ctx, ModelFile), view, ModelFile)
+    )
     if search:
         extra_conditions.append(_model_file_search_clause(search))
 
@@ -158,9 +188,11 @@ def search_model_file_filter(data: ModelFile, search: str) -> bool:
 @router.get("/{id}", response_model=ModelFilePublic)
 async def get_model_file(session: SessionDep, ctx: TenantContextDep, id: int):
     model_file = await ModelFile.one_by_id(session, id)
-    assert_resource_visible(
-        ctx, model_file, not_found_message=f"Model file {id} not found"
-    )
+    view = await load_allocation_view(session, ctx)
+    if view is None or model_file is None or not view.model_file_visible(model_file):
+        assert_resource_visible(
+            ctx, model_file, not_found_message=f"Model file {id} not found"
+        )
     return model_file
 
 

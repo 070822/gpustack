@@ -38,6 +38,10 @@ from fastapi import APIRouter
 from pydantic import BaseModel
 
 from gpustack.api.exceptions import BadRequestException
+from gpustack.api.gpu_allocation_visibility import (
+    load_allocation_view,
+    sees_cluster_through_allocation,
+)
 from gpustack.api.tenant import (
     assert_cluster_visible,
     assert_cluster_writable,
@@ -182,12 +186,22 @@ class TopologyViewPublic(BaseModel):
     suggestions: List[SuggestionPublic] = []
 
 
+async def _workers_visible_in_topology(session, ctx, cluster, workers):
+    """Every worker for the cluster's owner and grantees; for an Org that sees
+    the cluster only through GPU allocations, the workers carrying its cards."""
+    if not sees_cluster_through_allocation(ctx, cluster):
+        return workers
+    view = await load_allocation_view(session, ctx)
+    return [w for w in workers if view is not None and view.covers_worker(w.id)]
+
+
 @router.get("/{id}/topology", response_model=TopologyViewPublic)
 async def get_cluster_topology(session: SessionDep, ctx: TenantContextDep, id: int):
     """The saved mapping over the live fleet."""
     cluster = await Cluster.one_by_id(session, id)
     assert_cluster_visible(ctx, cluster, not_found_message=f"cluster {id} not found")
     workers = await Worker.all_by_field(session, "cluster_id", id)
+    workers = await _workers_visible_in_topology(session, ctx, cluster, workers)
     return await _view_public(
         cluster.topology, workers, await _gather_references(session, ctx, id)
     )
@@ -251,6 +265,7 @@ async def preview_cluster_topology(
     assert_cluster_visible(ctx, cluster, not_found_message=f"cluster {id} not found")
     topology = body.topology if body and body.topology is not None else cluster.topology
     workers = await Worker.all_by_field(session, "cluster_id", id)
+    workers = await _workers_visible_in_topology(session, ctx, cluster, workers)
     return await _view_public(
         topology, workers, await _gather_references(session, ctx, id)
     )

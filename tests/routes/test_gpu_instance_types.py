@@ -58,6 +58,7 @@ CTX = SimpleNamespace(
     is_platform_admin=True,
     current_principal_id=None,
     scoped_cluster_id=None,
+    gpu_allocation_cluster_ids=set(),
 )
 
 # Org MEMBER who can SEE cluster 1 via a grant but does not OWN it (owner is
@@ -70,6 +71,7 @@ CTX_NON_WRITER = SimpleNamespace(
     current_is_personal_scope=False,
     scoped_cluster_id=None,
     accessible_cluster_ids={1},
+    gpu_allocation_cluster_ids=set(),
 )
 
 REQUEST = SimpleNamespace(

@@ -16,6 +16,13 @@ from fastapi.responses import StreamingResponse, RedirectResponse
 from pydantic import StringConstraints
 
 from gpustack.api.streaming import tenant_streaming
+from gpustack.api.gpu_allocation_visibility import (
+    LiveAllocationView,
+    allocation_stream_filter,
+    allocation_view_applies,
+    load_allocation_view,
+    worker_list_conditions,
+)
 from gpustack.mixins.immutable import allow_immutable_field_update
 from gpustack.api.exceptions import (
     AlreadyExistsException,
@@ -241,6 +248,20 @@ def _worker_label_watch(label_filter_groups, fields, fuzzy_fields):
     return include, transform
 
 
+def _trim_worker_event(transform, live: LiveAllocationView):
+    """Run ``transform``, then reduce the worker to the subscriber's cards."""
+
+    async def wrapped(event: Event):
+        await transform(event)
+        if event.type == EventType.DELETED or not isinstance(event.data, WorkerPublic):
+            return
+        view = await live.get()
+        if view is not None:
+            view.trim_worker(event.data)
+
+    return wrapped
+
+
 @router.get("", response_model=WorkersPublic)
 async def get_workers(
     user: CurrentUserDep,
@@ -276,8 +297,16 @@ async def get_workers(
 
     # Worker carries denormalized owner_principal_id (synced from cluster), so
     # tenant filtering scopes the list to the caller's own Org — a shared
-    # cluster does not expose the owner's workers to the grantee.
-    extra_conditions = tenant_list_conditions(ctx, Worker)
+    # cluster does not expose the owner's workers to the grantee. An Org
+    # holding GPU allocations additionally sees the workers carrying its
+    # cards, reduced to those cards.
+    view = None
+    if allocation_view_applies(ctx):
+        async with async_session() as session:
+            view = await load_allocation_view(session, ctx)
+    extra_conditions = worker_list_conditions(
+        tenant_list_conditions(ctx, Worker), view, Worker
+    )
 
     if params.watch:
         watch_filter = None
@@ -289,10 +318,18 @@ async def get_workers(
             # The membership filter also receives rows leaving the selection,
             # so it can turn their updates into removal events.
             fields, fuzzy_fields = {}, {}
+        visibility_filter = None
+        if allocation_view_applies(ctx):
+            live = LiveAllocationView(ctx)
+            visibility_filter = allocation_stream_filter(
+                ctx, Worker, live, lambda v, w: v.worker_visible(w)
+            )
+            event_transform = _trim_worker_event(event_transform, live)
         return StreamingResponse(
             tenant_streaming(
                 Worker,
                 ctx,
+                visibility_filter=visibility_filter,
                 fields=fields,
                 fuzzy_fields=fuzzy_fields,
                 filter_func=watch_filter,
@@ -340,6 +377,9 @@ async def get_workers(
             )
             for worker in worker_list.items
         ]
+        if view is not None:
+            for public in public_list:
+                view.trim_worker(public)
         return WorkersPublic(items=public_list, pagination=worker_list.pagination)
 
 
@@ -418,9 +458,13 @@ async def get_worker(
     id: int,
 ):
     worker = await Worker.one_by_id(session, id)
-    assert_resource_visible(ctx, worker, not_found_message="worker not found")
+    view = await load_allocation_view(session, ctx)
+    if view is None or worker is None or not view.worker_visible(worker):
+        assert_resource_visible(ctx, worker, not_found_message="worker not found")
     me = user.worker is not None and user.worker.id == worker.id
     public = to_worker_public(worker, me, await _lookup_allocated(worker.id))
+    if view is not None:
+        view.trim_worker(public)
     if me and worker.deleted_at is None and worker.cluster_id is not None:
         cluster = await Cluster.one_by_id(session, worker.cluster_id)
         if cluster is not None and cluster.deleted_at is None and cluster.worker_config:

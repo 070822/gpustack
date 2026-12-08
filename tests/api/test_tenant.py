@@ -176,6 +176,7 @@ async def test_member_uses_team_org_via_header():
         [11, 12],  # _user_group_principal_ids (all groups, no org filter)
         _cluster_rows((101, 5), (102, 5)),  # _accessible_clusters
         _principal(id=5, kind=PrincipalType.ORG),  # org existence check
+        [],  # _gpu_allocation_clusters
     )
 
     ctx = await resolve_tenant_context(
@@ -191,6 +192,30 @@ async def test_member_uses_team_org_via_header():
     assert ctx.accessible_cluster_ids == {101, 102}
     assert ctx.accessible_cluster_owner_ids == {5}
     assert ctx.current_is_personal_scope is False
+    assert ctx.gpu_allocation_cluster_ids == set()
+
+
+@pytest.mark.asyncio
+async def test_cards_allocated_to_the_org_make_their_cluster_visible():
+    """Holding cards on a cluster shows the cluster, and nothing more: it is
+    not a cluster-access grant, and its owner does not become one whose
+    infrastructure (PV types and the like) the Org may use."""
+    user = _user(id=100, is_admin=False)
+    session = _session_returning(
+        [OrgRole.OWNER],
+        [],
+        _cluster_rows(),
+        _principal(id=5, kind=PrincipalType.ORG),
+        [301],  # _gpu_allocation_clusters
+    )
+
+    ctx = await resolve_tenant_context(
+        request=_request(), session=session, user=user, x_organization_id="5"
+    )
+
+    assert ctx.gpu_allocation_cluster_ids == {301}
+    assert ctx.accessible_cluster_ids == set()
+    assert ctx.accessible_cluster_owner_ids == set()
 
 
 @pytest.mark.asyncio
@@ -206,6 +231,7 @@ async def test_member_inherits_role_via_group_membership():
         [42],  # _user_group_principal_ids
         _cluster_rows((101, 5)),  # _accessible_clusters
         _principal(id=5, kind=PrincipalType.ORG),
+        [],  # _gpu_allocation_clusters
     )
 
     ctx = await resolve_tenant_context(
@@ -268,6 +294,7 @@ async def test_platform_admin_can_act_in_org_without_membership():
         [],  # _user_group_principal_ids
         _cluster_rows(),  # _accessible_clusters
         _principal(id=7, kind=PrincipalType.ORG),
+        [],  # _gpu_allocation_clusters
     )
 
     ctx = await resolve_tenant_context(
@@ -291,6 +318,7 @@ async def test_api_key_overrides_header():
         [],
         _cluster_rows(),  # _accessible_clusters
         _principal(id=42, kind=PrincipalType.ORG),
+        [],  # _gpu_allocation_clusters
     )
 
     ctx = await resolve_tenant_context(

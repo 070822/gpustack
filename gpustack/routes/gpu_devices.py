@@ -3,10 +3,14 @@ from typing import Dict
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 from gpustack.api.streaming import tenant_streaming
-from gpustack.api.tenant import (
-    assert_resource_visible,
-    tenant_list_conditions,
+from gpustack.api.gpu_allocation_visibility import (
+    LiveAllocationView,
+    allocation_stream_filter,
+    allocation_view_applies,
+    gpu_device_list_conditions,
+    load_allocation_view,
 )
+from gpustack.api.tenant import assert_resource_visible
 from gpustack.server.bus import Event, EventType
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
@@ -69,13 +73,26 @@ async def get_gpus(
     if cluster_id:
         fields["cluster_id"] = cluster_id
 
-    extra_conditions = tenant_list_conditions(ctx, GPUDevice)
+    view = None
+    if allocation_view_applies(ctx):
+        async with async_session() as session:
+            view = await load_allocation_view(session, ctx)
+    extra_conditions = gpu_device_list_conditions(ctx, view)
 
     if params.watch:
+        visibility_filter = None
+        if allocation_view_applies(ctx):
+            visibility_filter = allocation_stream_filter(
+                ctx,
+                GPUDevice,
+                LiveAllocationView(ctx),
+                lambda v, device: v.gpu_device_visible(device),
+            )
         return StreamingResponse(
             tenant_streaming(
                 GPUDevice,
                 ctx,
+                visibility_filter=visibility_filter,
                 fuzzy_fields=fuzzy_fields,
                 fields=fields,
                 event_transform=_inject_allocated_into_event,
@@ -93,6 +110,13 @@ async def get_gpus(
             extra_conditions=extra_conditions,
             order_by=params.order_by,
         )
+        if view is not None:
+            # The SQL match is by logical index; confirm each row by device
+            # identity so a card renumbered since its allocation was synced
+            # can never surface as the Org's.
+            paginated.items = [
+                device for device in paginated.items if view.gpu_device_visible(device)
+            ]
         vram_by_worker = {
             worker_id: await _lookup_vram_allocated(worker_id)
             for worker_id in {device.worker_id for device in paginated.items}
@@ -107,5 +131,7 @@ async def get_gpus(
 @router.get("/{id}", response_model=GPUDevicePublic)
 async def get_gpu(session: SessionDep, ctx: TenantContextDep, id: str):
     model = await GPUDevice.one_by_id(session, id)
-    assert_resource_visible(ctx, model, not_found_message="GPU device not found")
+    view = await load_allocation_view(session, ctx)
+    if view is None or model is None or not view.gpu_device_visible(model):
+        assert_resource_visible(ctx, model, not_found_message="GPU device not found")
     return to_gpu_device_public(model, await _lookup_vram_allocated(model.worker_id))

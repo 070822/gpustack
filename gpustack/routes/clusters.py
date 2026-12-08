@@ -13,6 +13,10 @@ from sqlalchemy.orm import selectinload
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.streaming import tenant_streaming
+from gpustack.api.gpu_allocation_visibility import (
+    allocation_view_applies,
+    scope_cluster_counts,
+)
 from gpustack.api.exceptions import (
     AlreadyExistsException,
     BadRequestException,
@@ -42,7 +46,7 @@ from gpustack.api.tenant import (
     validate_owner_principal,
 )
 from gpustack.schemas.workers import Worker, WorkerStateEnum
-from gpustack.server.bus import Event, event_field
+from gpustack.server.bus import Event, EventType, event_field
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
 from gpustack.server.worker_request import stream_to_worker
@@ -130,6 +134,21 @@ async def _redact_cluster_event(event: Event) -> None:
     }
 
 
+def _cluster_event_transform(ctx: TenantContext):
+    """Redact, then reduce counts for clusters seen through GPU allocations."""
+    if not allocation_view_applies(ctx):
+        return _redact_cluster_event
+
+    async def transform(event: Event) -> None:
+        await _redact_cluster_event(event)
+        if event.type == EventType.DELETED or not isinstance(event.data, ClusterPublic):
+            return
+        async with async_session() as session:
+            await scope_cluster_counts(session, ctx, [event.data])
+
+    return transform
+
+
 def get_server_url(request: Request, cluster_override: Optional[str]) -> str:
     """Resolve the worker-facing server URL.
 
@@ -162,6 +181,8 @@ def _is_cluster_visible(cluster: Cluster, ctx: TenantContext) -> bool:
     ):
         return True
     if cluster.id in ctx.accessible_cluster_ids:
+        return True
+    if cluster.id in ctx.gpu_allocation_cluster_ids:
         return True
     return False
 
@@ -276,7 +297,7 @@ async def get_clusters(
                 options=CLUSTER_LOAD_OPTIONS,
                 visibility_filter=visibility_check,
                 filter_func=_matches_gpu_filter,
-                event_transform=_redact_cluster_event,
+                event_transform=_cluster_event_transform(ctx),
             ),
             media_type="text/event-stream",
         )
@@ -295,6 +316,7 @@ async def get_clusters(
 
         if gpu_instance_enabled is not None:
             items = [c for c in items if _matches_gpu_filter(c)]
+        await scope_cluster_counts(session, ctx, items)
 
         if not items:
             return PaginatedList[ClusterPublic](
@@ -378,6 +400,7 @@ async def get_cluster(session: SessionDep, ctx: TenantContextDep, id: int):
         options=CLUSTER_LOAD_OPTIONS,
     )
     assert_cluster_visible(ctx, cluster, not_found_message=f"cluster {id} not found")
+    await scope_cluster_counts(session, ctx, [cluster])
     return cluster
 
 

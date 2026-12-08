@@ -1,5 +1,5 @@
 from datetime import date, datetime, timedelta, timezone
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 from fastapi import APIRouter, Query
 from sqlmodel import desc, distinct, select, func, col, and_, or_
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -19,7 +19,12 @@ from gpustack.schemas.dashboard import (
     TimeSeriesData,
 )
 from gpustack.api.exceptions import ForbiddenException
+from gpustack.api.gpu_allocation_visibility import (
+    AllocationView,
+    load_allocation_view,
+)
 from gpustack.api.tenant import TenantContext, assert_cluster_visible
+from gpustack.policies.gpu_allocation import worker_with_gpu_devices
 from gpustack.schemas.model_usage import ModelUsage
 from gpustack.schemas.models import Model, ModelInstance
 from gpustack.schemas.principals import OrgRole
@@ -87,6 +92,20 @@ async def dashboard(
         )
         active_models = await get_active_models(session, cluster_id, owner_principal_id)
 
+    view = await load_allocation_view(session, ctx)
+    if view is not None:
+        resource_counts, system_load = await get_allocation_infrastructure(
+            session, view, cluster_id
+        )
+        summary = SystemSummary(
+            cluster_id=cluster_id,
+            resource_counts=resource_counts,
+            system_load=system_load,
+            model_usage=model_usage,
+            active_models=active_models,
+        )
+        return summary
+
     infrastructure_owner_id = owner_principal_id if cluster_id is None else None
     resource_counts = await get_resource_counts(
         session, cluster_id, infrastructure_owner_id
@@ -101,6 +120,84 @@ async def dashboard(
     )
 
     return summary
+
+
+async def get_allocation_infrastructure(
+    session: AsyncSession,
+    view: AllocationView,
+    cluster_id: Optional[int] = None,
+) -> Tuple[ResourceCounts, SystemLoadSummary]:
+    """Infrastructure figures for an Org holding GPU allocations.
+
+    Counts and current load cover the Org's own clusters plus, on clusters it
+    holds cards on, those cards and the workers carrying them. Load history is
+    recorded per whole cluster, so it is only reported for the Org's own
+    clusters.
+    """
+    fields = {"deleted_at": None}
+    if cluster_id is not None:
+        fields["cluster_id"] = cluster_id
+    workers = await Worker.all_by_fields(
+        session,
+        fields=fields,
+        extra_conditions=[
+            or_(
+                Worker.owner_principal_id == view.principal_id,
+                Worker.id.in_(view.worker_ids or {-1}),
+            )
+        ],
+    )
+    scoped = [
+        (
+            w
+            if view.is_owner(w)
+            else worker_with_gpu_devices(
+                w,
+                [
+                    gpu
+                    for gpu in (w.status.gpu_devices or [])
+                    if view.allows_device(w.id, gpu)
+                ],
+            )
+        )
+        for w in workers
+    ]
+    owned_fields = {**fields, "owner_principal_id": view.principal_id}
+    cluster_count = None
+    if cluster_id is None:
+        owned = await Cluster.all_by_fields(
+            session,
+            fields={"deleted_at": None, "owner_principal_id": view.principal_id},
+        )
+        cluster_count = len({c.id for c in owned} | {w.cluster_id for w in workers})
+    counts = ResourceCounts(
+        cluster_count=cluster_count,
+        worker_count=len(scoped),
+        gpu_count=sum(len(w.status.gpu_devices or []) for w in scoped),
+        model_count=await Model.count_by_fields(session, owned_fields),
+        model_instance_count=await ModelInstance.count_by_fields(session, owned_fields),
+    )
+
+    current = next(
+        (load for load in compute_system_load(scoped) if load.cluster_id == cluster_id),
+        SystemLoad(cluster_id=cluster_id, cpu=0, ram=0, gpu=0, vram=0),
+    )
+    history = HistorySystemLoad(cpu=[], ram=[], gpu=[], vram=[])
+    owns_cluster = cluster_id is not None and any(
+        w.cluster_id == cluster_id and view.is_owner(w) for w in workers
+    )
+    if cluster_id is None or owns_cluster:
+        history = (
+            await get_system_load(
+                session, cluster_id, None if owns_cluster else view.principal_id
+            )
+        ).history
+    return counts, SystemLoadSummary(
+        current=CurrentSystemLoad(
+            cpu=current.cpu, ram=current.ram, gpu=current.gpu, vram=current.vram
+        ),
+        history=history,
+    )
 
 
 async def get_resource_counts(
