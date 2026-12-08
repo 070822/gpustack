@@ -4,10 +4,13 @@ from types import SimpleNamespace
 
 import pytest
 
+from gpustack.policies.base import WorkerFilterChain
 from gpustack.policies.gpu_allocation import build_gpu_scope, device_key
+from gpustack.policies.worker_filters.cluster_filter import ClusterFilter
 from gpustack.policies.worker_filters.gpu_allocation_filter import (
     NO_ALLOCATED_GPUS_MESSAGE,
     GPUAllocationFilter,
+    with_gpu_allocation_filter,
 )
 from gpustack.scheduler.scheduler import _placement_within_gpu_scope
 from tests.utils.gpu_devices import gpu, worker
@@ -90,6 +93,28 @@ async def test_manual_selection_of_a_foreign_card_is_refused(cluster):
 
 
 @pytest.mark.asyncio
+async def test_messages_count_only_the_orgs_workers(cluster):
+    # A third worker of the shared cluster holds none of the org's cards, and a
+    # worker of another cluster reuses a name the org's selection names.
+    idle = worker([gpu(0, uuid="w3-0")], id=3)
+    foreign = worker([gpu(0, uuid="x-0"), gpu(2, uuid="x-2")], id=4)
+    foreign.name, foreign.cluster_id = "node-1", 2
+    scope = build_gpu_scope(ORG_A, OWNER, cluster.allocations)
+    model = _model(ORG_A, gpu_ids=["node-1:cuda:0"])
+    chain = await with_gpu_allocation_filter(model, [ClusterFilter(model)], scope)
+    workers, messages = await WorkerFilterChain(chain).filter(
+        cluster.workers + [idle, foreign]
+    )
+
+    assert [(w.id, [g.index for g in w.status.gpu_devices]) for w in workers] == [
+        (1, [0, 1]),
+        (2, [3]),
+    ]
+    assert messages[0].startswith("Matched 2 workers holding 3 GPUs")
+    assert "Matched 2 workers by cluster selector." in messages
+
+
+@pytest.mark.asyncio
 async def test_unpartitioned_cluster_is_unchanged(cluster):
     scope = build_gpu_scope(ORG_A, OWNER, [])
     workers, messages = await GPUAllocationFilter(_model(ORG_A), scope=scope).filter(
@@ -140,3 +165,14 @@ def test_admission_reads_the_locked_devices_not_the_search_copy(cluster):
     locked = {w.id: w for w in cluster.workers}
     assert not _placement_within_gpu_scope(scope, [_candidate(1, [0])], locked)
     assert _placement_within_gpu_scope(scope, [_candidate(1, [2])], locked)
+
+
+@pytest.mark.asyncio
+async def test_unpartitioned_cluster_keeps_the_cluster_filter_first(cluster):
+    model = _model(ORG_A)
+    rest = [ClusterFilter(model)]
+    scope = build_gpu_scope(ORG_A, OWNER, [])
+    assert await with_gpu_allocation_filter(model, rest, scope) == rest
+    # An empty fleet still gets the cluster filter's own account of it.
+    _, messages = await WorkerFilterChain(rest).filter([])
+    assert messages == ["Matched 0 workers by cluster selector."]

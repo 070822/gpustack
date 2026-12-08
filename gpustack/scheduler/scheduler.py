@@ -56,7 +56,7 @@ from gpustack.policies.worker_filters.pd_mode_filter import PDModeRuntimeFilter
 from gpustack.policies.worker_filters.cluster_filter import ClusterFilter
 from gpustack.policies.worker_filters.gather_floor_filter import GatherFloorFilter
 from gpustack.policies.worker_filters.gpu_allocation_filter import (
-    GPUAllocationFilter,
+    with_gpu_allocation_filter,
 )
 from gpustack.policies.gpu_allocation import (
     GPUScope,
@@ -1325,16 +1325,19 @@ async def find_candidate(
 
     # Filter workers.
     gpu_scope = await load_model_gpu_scope(session, model)
-    filters = [
-        ClusterFilter(model),
-        GPUAllocationFilter(model, scope=gpu_scope),
-        GPUMatchingFilter(model),
-        LabelMatchingFilter(model),
-        StatusFilter(model, require_managed),
-        BackendFrameworkFilter(model),
-        LocalPathFilter(model),
-        PDModeRuntimeFilter(model),
-    ]
+    filters = await with_gpu_allocation_filter(
+        model,
+        [
+            ClusterFilter(model),
+            GPUMatchingFilter(model),
+            LabelMatchingFilter(model),
+            StatusFilter(model, require_managed),
+            BackendFrameworkFilter(model),
+            LocalPathFilter(model),
+            PDModeRuntimeFilter(model),
+        ],
+        scope=gpu_scope,
+    )
     if floor is not None:
         # Last, so its message names the workers the cheaper filters left --
         # "kept 0 of 1" after a label selector has already cut the fleet to one

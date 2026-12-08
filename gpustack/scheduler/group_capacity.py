@@ -41,7 +41,7 @@ from gpustack.policies.worker_filters.backend_framework_filter import (
 from gpustack.policies.worker_filters.cluster_filter import ClusterFilter
 from gpustack.policies.worker_filters.gpu_matching_filter import GPUMatchingFilter
 from gpustack.policies.worker_filters.gpu_allocation_filter import (
-    GPUAllocationFilter,
+    with_gpu_allocation_filter,
 )
 from gpustack.policies.worker_filters.label_matching_filter import LabelMatchingFilter
 from gpustack.policies.worker_filters.local_path_filter import LocalPathFilter
@@ -894,19 +894,21 @@ class GroupCapacity:
         model = role_effective_model(self._model, role)
         self._projected[role] = _RoleProjection(model, cpu_only, ram_claim)
 
-        chain = WorkerFilterChain(
-            [
-                ClusterFilter(model),
-                GPUAllocationFilter(model),
-                GPUMatchingFilter(model),
-                LabelMatchingFilter(model),
-                StatusFilter(model),
-                BackendFrameworkFilter(model),
-                LocalPathFilter(model),
-                PDModeRuntimeFilter(model),
-            ]
-        )
         try:
+            chain = WorkerFilterChain(
+                await with_gpu_allocation_filter(
+                    model,
+                    [
+                        ClusterFilter(model),
+                        GPUMatchingFilter(model),
+                        LabelMatchingFilter(model),
+                        StatusFilter(model),
+                        BackendFrameworkFilter(model),
+                        LocalPathFilter(model),
+                        PDModeRuntimeFilter(model),
+                    ],
+                )
+            )
             # The second half of that tuple is why a worker is not here, in
             # the filters' own words, and it is carried rather than dropped. It
             # is the same text `find_candidate` prints on the single-instance path

@@ -19,8 +19,10 @@ class GPUAllocationFilter(WorkerFilter):
 
     Drops workers on which the organization has no usable card and hands the
     rest on as copies that report only the usable cards (see
-    :meth:`GPUScope.trim`). Must run after the cluster filter: the scope is
-    the allocation picture of the model's own cluster.
+    :meth:`GPUScope.trim`). Runs before the cluster filter: on a partitioned
+    cluster the workers it keeps are the only ones later messages may count,
+    so no message reveals how large the shared cluster is. It keeps only the
+    model's own cluster itself, because the scope describes that cluster.
 
     A manual ``gpu_selector.gpu_ids`` naming a card outside the scope cannot
     be satisfied at all, so it empties the candidate list with a message
@@ -50,6 +52,7 @@ class GPUAllocationFilter(WorkerFilter):
         scope = await self._get_scope()
         if not scope.restricted:
             return workers, []
+        workers = [w for w in workers if w.cluster_id == self._model.cluster_id]
 
         denied = self._denied_manual_gpu_ids(scope, workers)
         if denied:
@@ -91,3 +94,27 @@ class GPUAllocationFilter(WorkerFilter):
             ):
                 denied.append(gpu_id)
         return denied
+
+
+async def with_gpu_allocation_filter(
+    model, filters: List[WorkerFilter], scope: Optional[GPUScope] = None
+) -> List[WorkerFilter]:
+    """Put the allocation filter in front of ``filters`` on a partitioned cluster.
+
+    Running first keeps every later message to the organization's own workers.
+    On an unpartitioned cluster the filter changes nothing, and leaving it out
+    keeps the chain's first message the cluster filter's, which still reports
+    a cluster with no workers at all.
+
+    Args:
+        model: The model, or role projection, being placed.
+        filters: The rest of the chain, starting with the cluster filter.
+        scope: The model's GPU scope when the caller already loaded it.
+
+    Returns:
+        The filters to chain.
+    """
+    allocation = GPUAllocationFilter(model, scope=scope)
+    if not (await allocation._get_scope()).restricted:
+        return filters
+    return [allocation, *filters]
