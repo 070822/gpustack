@@ -29,6 +29,8 @@ Hedef, benchmark oluşturulurken sabitlenir. Değiştirilen URL'yi kullanmak iç
 3. Bir örnek seçin ve yapılandırmaları doldurun.
 4. `Save` düğmesine tıklayın.
 
+Karşılaştırmalar her Worker üzerinde tek tek çalışır. Aynı Worker üzerinde başka bir karşılaştırma çalışırken veya beklerken oluşturulan karşılaştırma `Queued` olarak görünür ve durum mesajı önünde kaç karşılaştırma olduğunu belirtir.
+
 ### ShareGPT İş Yükü Uzunlukları { #sharegpt-workload-lengths }
 
 Yerleşik ShareGPT veri kümesinde giriş token uzunluğu için isteğe bağlı alt sınır, üst sınır veya ikisini birden belirleyebilirsiniz. GPUStack, tokenleştiricinin saydığı token sayısı bu sınırlara uyan ilk tur istemlerini tutar. Çıkış token uzunluğu isteğe bağlıdır: ayarlanırsa seçilen her istem için aynı üst sınır istenir; ayarlanmazsa her istemin veri kümesindeki referans yanıt uzunluğu kullanılır. Aralığa uyan istem yoksa çalışma benchmark istekleri gönderilmeden başarısız olur.

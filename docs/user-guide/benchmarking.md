@@ -38,6 +38,8 @@ use a changed URL. Progress reporting keeps the worker's management address.
 3. Select an instance and fill in the configurations.
 4. Click the `Save` button.
 
+Benchmarks run one at a time on each worker. A benchmark created while another one is running or waiting on the same worker shows `Queued`, and its status message says how many benchmarks are ahead of it.
+
 ### ShareGPT workload lengths
 
 For the built-in ShareGPT dataset, optionally set a minimum input token length,
