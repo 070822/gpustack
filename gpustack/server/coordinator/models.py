@@ -67,6 +67,11 @@ class _ModelRegistry:
             'gpustack.schemas.model_routes', 'ModelRouteTarget'
         ),
         'cluster': lambda: _import_model('gpustack.schemas.clusters', 'Cluster'),
+        # Cards change hands on whichever server served the request; the
+        # leader's scheduler retries pending instances on these events.
+        'gpuallocation': lambda: _import_model(
+            'gpustack.schemas.gpu_allocations', 'GPUAllocation'
+        ),
         'workerpool': lambda: _import_model('gpustack.schemas.clusters', 'WorkerPool'),
         'cloudcredential': lambda: _import_model(
             'gpustack.schemas.clusters', 'CloudCredential'

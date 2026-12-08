@@ -234,7 +234,7 @@ def test_v231_indexes_run_for_databases_already_at_v230():
         for step in scripts.iterate_revisions(
             scripts.get_current_head(), "a7e2c9d4f681"
         )
-        if step.revision != "921586f4a09b"
+        if step.revision not in ("921586f4a09b", "5d1e7a3c9b42")
     )
     assert [step.revision for step in pending] == ["c8d3e6f1a902"]
 
