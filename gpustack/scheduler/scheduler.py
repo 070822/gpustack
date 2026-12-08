@@ -4,7 +4,7 @@ import json
 import logging
 import os
 import queue
-from typing import Dict, List, Sequence, Tuple, Optional, Union
+from typing import Dict, Iterable, List, Sequence, Tuple, Optional, Union
 from weakref import WeakValueDictionary
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -55,6 +55,14 @@ from gpustack.policies.worker_filters.local_path_filter import LocalPathFilter
 from gpustack.policies.worker_filters.pd_mode_filter import PDModeRuntimeFilter
 from gpustack.policies.worker_filters.cluster_filter import ClusterFilter
 from gpustack.policies.worker_filters.gather_floor_filter import GatherFloorFilter
+from gpustack.policies.worker_filters.gpu_allocation_filter import (
+    GPUAllocationFilter,
+)
+from gpustack.policies.gpu_allocation import (
+    GPUScope,
+    describe_scope,
+    load_model_gpu_scope,
+)
 from gpustack.scheduler.model_registry import detect_model_type
 from gpustack.scheduler.meta_registry import get_model_meta
 from gpustack.scheduler.queue import AsyncUniqueQueue
@@ -62,6 +70,7 @@ from gpustack.policies.worker_filters.status_filter import StatusFilter
 from gpustack import envs
 from gpustack.schemas.inference_backend import is_built_in_backend
 from gpustack.schemas.clusters import Cluster, GatherStrategyEnum
+from gpustack.schemas.gpu_allocations import GPUAllocation
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.schemas.models import (
     ROUTER_DEFAULT_MEMORY,
@@ -181,6 +190,10 @@ class Scheduler:
 
         logger.info("Scheduler started.")
 
+        self._allocation_watch = asyncio.create_task(
+            self._rescan_on_gpu_allocation_change()
+        )
+
         # Bootstrap pending state once at startup; replaces the bus replay
         # of every existing instance which would flood the queue (#4794).
         await self._enqueue_pending_instances()
@@ -201,6 +214,33 @@ class Scheduler:
             # Single-instance path; the IntervalTrigger above is still the
             # full-scan fallback for anything missed here.
             await self._enqueue_event_instance(event.data)
+
+    async def _rescan_on_gpu_allocation_change(self):
+        """Retry pending instances as soon as cards change hands.
+
+        Instances that could not be placed for want of the organization's
+        cards would otherwise wait for the next periodic scan. One assign or
+        reclaim publishes an event per device, so the rescan is debounced:
+        events arriving while one is queued fold into it.
+        """
+        rescan: Optional[asyncio.Task] = None
+
+        async def _debounced():
+            await asyncio.sleep(1)
+            await self._enqueue_pending_instances()
+
+        try:
+            async for event in GPUAllocation.subscribe(
+                source="scheduler_gpu_allocations",
+                event_types={EventType.CREATED, EventType.DELETED},
+                replay_existing=False,
+            ):
+                if event.type not in (EventType.CREATED, EventType.DELETED):
+                    continue
+                if rescan is None or rescan.done():
+                    rescan = asyncio.create_task(_debounced())
+        except Exception as e:
+            logger.error(f"GPU allocation watch stopped: {e}")
 
     async def _enqueue_pending_instances(self):
         """
@@ -740,6 +780,17 @@ async def _lock_scheduling_admission(
     ):
         await session.rollback()
         return None
+    # Read under the Worker row locks: allocation changes take the same locks,
+    # so the cards checked here cannot change hands before this commits.
+    gpu_scope = await load_model_gpu_scope(session, model)
+    if not _placement_within_gpu_scope(gpu_scope, candidates.values(), indexed):
+        logger.warning(
+            "Refusing placement of model %s outside the GPUs available to its "
+            "organization; it will be rescheduled",
+            model.name,
+        )
+        await session.rollback()
+        return None
     for candidate in candidates.values():
         candidate.worker = indexed[candidate.worker.id]
         for subordinate in candidate.subordinate_workers or []:
@@ -747,6 +798,38 @@ async def _lock_scheduling_admission(
             subordinate.worker_name, subordinate.worker_ip = worker.name, worker.ip
             subordinate.worker_ifname = worker.ifname
     return {identity: rows[identity] for identity in identities}
+
+
+def _placement_within_gpu_scope(
+    scope: GPUScope,
+    candidates: Iterable[ModelInstanceScheduleCandidate],
+    workers: Dict[int, Worker],
+) -> bool:
+    """Whether every card of every candidate, main and subordinate, is in scope.
+
+    ``workers`` are the freshly locked rows, so the check reads the devices
+    the workers report now rather than the copies the search worked on.
+    """
+    if not scope.restricted:
+        return True
+    for candidate in candidates:
+        bindings = [(candidate.worker.id, candidate.gpu_type, candidate.gpu_indexes)]
+        bindings += [
+            (sub.worker_id, sub.gpu_type, sub.gpu_indexes)
+            for sub in candidate.subordinate_workers or []
+        ]
+        for worker_id, gpu_type, gpu_indexes in bindings:
+            worker = workers.get(worker_id)
+            if worker is None:
+                return False
+            if gpu_indexes:
+                if scope.disallowed_indexes(worker, gpu_type, gpu_indexes):
+                    return False
+            elif not scope.has_devices_on(worker):
+                # An accelerator-free member still has to sit on a worker the
+                # organization holds cards on.
+                return False
+    return True
 
 
 async def _lock_scheduling_instances(session, expected):
@@ -1241,8 +1324,10 @@ async def find_candidate(
     managed_sglang = managed_sglang and role is None and sglang_smg_mode(model)
 
     # Filter workers.
+    gpu_scope = await load_model_gpu_scope(session, model)
     filters = [
         ClusterFilter(model),
+        GPUAllocationFilter(model, scope=gpu_scope),
         GPUMatchingFilter(model),
         LabelMatchingFilter(model),
         StatusFilter(model, require_managed),
@@ -1359,12 +1444,30 @@ async def find_candidate(
         resource_fit_messages = candidates_selector.get_messages() or [
             "No workers meet the resource requirements."
         ]
+        messages.extend(_scope_shortfall_messages(gpu_scope, cpu_only, workers))
         messages.extend(resource_fit_messages)
     elif candidate and candidate.overcommit:
         messages.extend(candidates_selector.get_messages())
 
     # Return the candidate and messages.
     return candidate, messages
+
+
+def _scope_shortfall_messages(
+    scope: GPUScope, cpu_only: bool, workers: List[Worker]
+) -> List[str]:
+    """Name the organization's share when a partitioned cluster cannot fit.
+
+    On a partitioned cluster "not enough GPUs" means not enough of the
+    organization's GPUs, however many free cards other organizations hold.
+    """
+    if not scope.restricted or cpu_only:
+        return []
+    return [
+        "Insufficient GPUs available to the model's organization. "
+        + describe_scope(scope, workers)
+        + "\n"
+    ]
 
 
 def pick_highest_score_candidate(candidates: List[ModelInstanceScheduleCandidate]):

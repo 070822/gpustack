@@ -25,6 +25,13 @@ from gpustack.schemas.models import (
 from gpustack.server.model_revisions import deployment_spec
 from gpustack.server.scaling_scheduler import compute_desired_replicas
 
+from tests.utils.gpu_devices import stub_unpartitioned_clusters
+
+
+@pytest.fixture(autouse=True)
+def _unpartitioned_clusters(monkeypatch):
+    stub_unpartitioned_clusters(monkeypatch)
+
 
 def deployment(**values):
     if values.get("scaling_schedule"):

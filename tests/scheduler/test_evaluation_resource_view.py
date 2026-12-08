@@ -15,6 +15,13 @@ from gpustack.schemas.port_reservations import WorkerPortAvailability
 from tests.fixtures.workers.fixtures import linux_nvidia_22_H100_80gx8
 from tests.utils.mock import mock_async_session
 
+from tests.utils.gpu_devices import stub_unpartitioned_clusters
+
+
+@pytest.fixture(autouse=True)
+def _unpartitioned_clusters(monkeypatch):
+    stub_unpartitioned_clusters(monkeypatch)
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('fits', [False, True])

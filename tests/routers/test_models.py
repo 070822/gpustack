@@ -63,6 +63,13 @@ from gpustack.schemas.principals import (
     platform_principal_id,
 )
 from gpustack.utils.export_limits import attachment_headers
+from tests.utils.gpu_devices import stub_unpartitioned_clusters
+
+
+@pytest.fixture(autouse=True)
+def _unpartitioned_clusters(monkeypatch):
+    stub_unpartitioned_clusters(monkeypatch)
+
 
 DEFAULT_ORG_ID = platform_principal_id()
 CUSTOM_ORG_ID = 5

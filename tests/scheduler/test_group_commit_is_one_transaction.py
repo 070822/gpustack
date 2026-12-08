@@ -23,6 +23,13 @@ from gpustack.schemas.models import (
 from gpustack.scheduler.scheduler import apply_candidate_to_instance
 from tests.utils.model import new_model_instance_workload
 
+from tests.utils.gpu_devices import stub_unpartitioned_clusters
+
+
+@pytest.fixture(autouse=True)
+def _unpartitioned_clusters(monkeypatch):
+    stub_unpartitioned_clusters(monkeypatch)
+
 
 @pytest.fixture(autouse=True)
 def server_version(monkeypatch):

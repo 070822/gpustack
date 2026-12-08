@@ -40,6 +40,9 @@ from gpustack.policies.worker_filters.backend_framework_filter import (
 )
 from gpustack.policies.worker_filters.cluster_filter import ClusterFilter
 from gpustack.policies.worker_filters.gpu_matching_filter import GPUMatchingFilter
+from gpustack.policies.worker_filters.gpu_allocation_filter import (
+    GPUAllocationFilter,
+)
 from gpustack.policies.worker_filters.label_matching_filter import LabelMatchingFilter
 from gpustack.policies.worker_filters.local_path_filter import LocalPathFilter
 from gpustack.policies.worker_filters.pd_mode_filter import PDModeRuntimeFilter
@@ -894,6 +897,7 @@ class GroupCapacity:
         chain = WorkerFilterChain(
             [
                 ClusterFilter(model),
+                GPUAllocationFilter(model),
                 GPUMatchingFilter(model),
                 LabelMatchingFilter(model),
                 StatusFilter(model),

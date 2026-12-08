@@ -17,6 +17,7 @@ from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
 from gpustack.config.config import Config
 from gpustack.policies.base import ModelInstanceScheduleCandidate
 from gpustack.policies.worker_filters.label_matching_filter import LabelMatchingFilter
+from gpustack.policies.gpu_allocation import load_model_gpu_scope
 from gpustack import envs
 from gpustack.routes.models import validate_model_in
 from gpustack.scheduler import scheduler
@@ -234,6 +235,28 @@ def make_hashable_key(
     return hashlib.md5(key_data.encode()).hexdigest()
 
 
+async def workers_in_gpu_scope(
+    session: AsyncSession, model: ModelSpec, workers: List[Worker]
+) -> List[Worker]:
+    """Workers of the spec's cluster, trimmed to its organization's cards.
+
+    Workers of other clusters pass through untouched; the cluster filter
+    drops them later, and the allocation picture loaded here is the spec's
+    own cluster's only.
+    """
+    cluster_id = getattr(model, "cluster_id", None)
+    if cluster_id is None:
+        return workers
+    scope = await load_model_gpu_scope(session, model)
+    if not scope.restricted:
+        return workers
+    return [
+        scope.trim(w) if w.cluster_id == cluster_id else w
+        for w in workers
+        if w.cluster_id != cluster_id or scope.has_devices_on(w)
+    ]
+
+
 async def visible_cache_service(
     session: AsyncSession, model: ModelSpec
 ) -> Optional[CacheService]:
@@ -300,6 +323,10 @@ async def evaluate_model_with_cache(
     # concurrently over one session, so a query raising here would take the
     # whole request down instead of reporting the one spec it belongs to.
     try:
+        # Trimmed before anything reads them: the catalog spec lookup and the
+        # cache key see only the cards the spec's organization may use, so a
+        # verdict never reflects, nor is shared across, another org's cards.
+        workers = await workers_in_gpu_scope(session, model, workers)
         # Fetched once: it keys the cache, and the evaluation reads it again.
         cache_service = await visible_cache_service(session, model)
         cache_instances = await cache_instances_in(
@@ -1227,7 +1254,12 @@ async def evaluate_model_input(
     cluster_id: Optional[int] = None,
 ) -> Tuple[bool, List[str]]:
     try:
-        await validate_model_in(session, model, cluster_id=cluster_id)
+        await validate_model_in(
+            session,
+            model,
+            cluster_id=cluster_id,
+            owner_principal_id=getattr(model, "owner_principal_id", None),
+        )
     except HTTPException as e:
         return False, [e.message]
     except Exception as e:

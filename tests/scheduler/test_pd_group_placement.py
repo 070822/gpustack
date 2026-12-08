@@ -62,6 +62,13 @@ from tests.fixtures.workers.fixtures import (
     linux_nvidia_7_a100_80gx2,
 )
 from tests.utils.topology_layers import layer_obj, lid
+from tests.utils.gpu_devices import stub_unpartitioned_clusters
+
+
+@pytest.fixture(autouse=True)
+def _unpartitioned_clusters(monkeypatch):
+    stub_unpartitioned_clusters(monkeypatch)
+
 
 GIB = 1024**3
 
