@@ -180,6 +180,31 @@ def gpu_device_list_conditions(ctx: TenantContext, view: Optional[AllocationView
     return [or_(and_(*conditions), allocated)]
 
 
+def allocated_cluster_list_conditions(
+    ctx: TenantContext, conditions: List[Any], model
+) -> List[Any]:
+    """Widen cluster list ``conditions`` to the clusters the Org holds cards on.
+
+    Used where a list is otherwise limited to the clusters the caller
+    manages: the Org works on its cards there, so such a cluster belongs in
+    its cluster, node and deployment views, read-only. No conditions means an
+    unfiltered caller, which sees everything already.
+    """
+    if not conditions or not allocation_view_applies(ctx):
+        return conditions
+    return [
+        or_(
+            and_(*conditions),
+            model.id.in_(ctx.gpu_allocation_cluster_ids),
+        )
+    ]
+
+
+def holds_cards_on_cluster(ctx: Optional[TenantContext], cluster_id: Any) -> bool:
+    """Whether the Organization of ``ctx`` holds GPU allocations on the cluster."""
+    return allocation_view_applies(ctx) and cluster_id in ctx.gpu_allocation_cluster_ids
+
+
 def sees_cluster_through_allocation(ctx: TenantContext, cluster: Any) -> bool:
     """Whether ``cluster`` is visible to ``ctx`` only because of allocations.
 
@@ -249,10 +274,34 @@ async def scope_cluster_counts(
     for cluster in targets:
         counts = await allocation_cluster_counts(session, view, cluster.id)
         for name, value in counts.items():
-            if hasattr(cluster, f"_{name}"):
-                setattr(cluster, f"_{name}", value)
-            else:
-                setattr(cluster, name, value)
+            _override_count(cluster, name, value)
+
+
+def _override_count(cluster: Any, name: str, value: int) -> None:
+    """Set one count on a ``Cluster`` row or a ``ClusterPublic`` object.
+
+    A ``Cluster`` row exposes its counts as computed properties backed by
+    private attributes. A row loaded from the database has no private
+    storage yet (``__pydantic_private__`` is None), and reading or writing a
+    private attribute then raises ``TypeError`` rather than
+    ``AttributeError``, so the storage is created, with the declared
+    defaults, before the override is written.
+    """
+    private_attributes = getattr(type(cluster), "__private_attributes__", {})
+    private_name = f"_{name}"
+    if private_name not in private_attributes:
+        setattr(cluster, name, value)
+        return
+    if getattr(cluster, "__pydantic_private__", None) is None:
+        object.__setattr__(
+            cluster,
+            "__pydantic_private__",
+            {
+                key: attribute.get_default()
+                for key, attribute in private_attributes.items()
+            },
+        )
+    setattr(cluster, private_name, value)
 
 
 class LiveAllocationView:

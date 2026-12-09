@@ -14,7 +14,9 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.streaming import tenant_streaming
 from gpustack.api.gpu_allocation_visibility import (
+    allocated_cluster_list_conditions,
     allocation_view_applies,
+    holds_cards_on_cluster,
     scope_cluster_counts,
 )
 from gpustack.api.exceptions import (
@@ -217,6 +219,33 @@ def _cluster_manageable_conditions(ctx: TenantContext) -> List[Any]:
     return [Cluster.owner_principal_id == ctx.current_principal_id]
 
 
+def _cluster_list_conditions(
+    ctx: TenantContext, mine: bool, include_allocated: bool
+) -> List[Any]:
+    """SQL conditions of a cluster list; see :func:`get_clusters`."""
+    if not mine:
+        return cluster_visibility_conditions(ctx, Cluster)
+    conditions = _cluster_manageable_conditions(ctx)
+    if include_allocated:
+        conditions = allocated_cluster_list_conditions(ctx, conditions, Cluster)
+    return conditions
+
+
+def _cluster_list_check(ctx: TenantContext, mine: bool, include_allocated: bool):
+    """Python twin of :func:`_cluster_list_conditions`, for watch events."""
+    if not mine:
+        return lambda c: _is_cluster_visible(c, ctx)
+
+    def check(cluster) -> bool:
+        if _is_cluster_manageable(cluster, ctx):
+            return True
+        return include_allocated and holds_cards_on_cluster(
+            ctx, event_field(cluster, "id")
+        )
+
+    return check
+
+
 def _k8s_options_has_gpu_instance_options(k8s_options: Any) -> bool:
     """Whether a ``k8s_options`` value opts in to GPU-instance handling.
 
@@ -238,6 +267,14 @@ async def get_clusters(
     name: str = None,
     search: str = None,
     mine: bool = False,
+    include_allocated: bool = Query(
+        False,
+        description=(
+            "With ``mine=true``, also return the clusters on which the "
+            "current Organization holds GPU allocations. The Organization "
+            "deploys onto its cards there but does not manage the cluster."
+        ),
+    ),
     gpu_instance_enabled: Optional[bool] = Query(
         None,
         description=(
@@ -257,7 +294,9 @@ async def get_clusters(
     ``mine=true`` restricts to clusters the caller can manage: ownership
     must match the current principal and the caller must be an Org owner
     or platform admin. Cluster-scoped system accounts see their own cluster;
-    platform admin in "All" mode sees everything.
+    platform admin in "All" mode sees everything. ``include_allocated=true``
+    adds, read-only, the clusters on which the Organization holds GPU
+    allocations, so its cluster, node and deployment views reach its cards.
 
     ``gpu_instance_enabled`` partitions visible clusters by purpose so
     the deploy picker and the GPU-instance picker each see only the
@@ -271,11 +310,7 @@ async def get_clusters(
     if name:
         fields = {"name": name}
 
-    extra_conditions = (
-        _cluster_manageable_conditions(ctx)
-        if mine
-        else cluster_visibility_conditions(ctx, Cluster)
-    )
+    extra_conditions = _cluster_list_conditions(ctx, mine, include_allocated)
 
     def _matches_gpu_filter(c: Cluster) -> bool:
         if gpu_instance_enabled is None:
@@ -283,11 +318,7 @@ async def get_clusters(
         return _cluster_has_gpu_instance_options(c) == gpu_instance_enabled
 
     if params.watch:
-        visibility_check = (
-            (lambda c: _is_cluster_manageable(c, ctx))
-            if mine
-            else (lambda c: _is_cluster_visible(c, ctx))
-        )
+        visibility_check = _cluster_list_check(ctx, mine, include_allocated)
         return StreamingResponse(
             tenant_streaming(
                 Cluster,
