@@ -15,12 +15,34 @@ from typing import (
 
 import aiohttp
 
+from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.workers import Worker
 from gpustack.utils.network import use_proxy_env_for_url
 
 logger = logging.getLogger(__name__)
 
 _TIMEOUT = 15
+
+
+class WorkerTunnelDisconnected(aiohttp.ClientConnectionError):
+    """A tunnel-mode worker whose tunnel is not connected right now."""
+
+
+def _ensure_dialable(worker: Worker) -> None:
+    """Refuse a request a tunnel-mode worker cannot receive.
+
+    A tunnel-mode worker is reached only through its tunnel; it sits where the
+    server cannot route to it. Without a connected tunnel, dialing its address
+    directly does not fail fast -- the connection attempt hangs until the TCP
+    stack gives up, minutes later -- so the request fails here instead.
+    """
+    if (
+        worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL
+        and not worker.proxy_address
+    ):
+        raise WorkerTunnelDisconnected(
+            f"Worker {worker.id} is in tunnel mode and its tunnel is not connected"
+        )
 
 
 async def is_worker_reachable(
@@ -101,6 +123,7 @@ async def _request_to_worker(
     Raises:
         aiohttp.ClientError: If raise_on_error=True and response is non-2xx.
     """
+    _ensure_dialable(worker)
     url = _build_url(worker, path)
     params = _convert_params(params)
 
