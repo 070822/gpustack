@@ -31,7 +31,7 @@ GPUStack 可以对运行中的模型实例执行基准测试。基准测试由 W
 3. 选择实例并填写配置。
 4. 单击 `Save` 按钮。
 
-每个 Worker 上的基准测试逐个运行。如果同一 Worker 上已有基准测试正在运行或等待，新建的基准测试会显示为 `Queued`，状态信息中会说明前面还有几个基准测试。
+同一模型的基准测试逐个运行，不同模型的基准测试可以在同一 Worker 上同时运行，最多 8 个（在 Worker 上设置 `GPUSTACK_BENCHMARK_MAX_CONCURRENT_PER_WORKER` 可修改上限）。如果同一模型已有基准测试正在运行或等待，新建的基准测试会显示为 `Queued`，状态信息中会说明该模型前面还有几个基准测试。Worker 上同时运行的数量已达上限时，状态信息会说明正在等待空闲名额。
 
 ### ShareGPT 工作负载长度 { #sharegpt-workload-lengths }
 

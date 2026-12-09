@@ -29,7 +29,7 @@ Hedef, benchmark oluşturulurken sabitlenir. Değiştirilen URL'yi kullanmak iç
 3. Bir örnek seçin ve yapılandırmaları doldurun.
 4. `Save` düğmesine tıklayın.
 
-Karşılaştırmalar her Worker üzerinde tek tek çalışır. Aynı Worker üzerinde başka bir karşılaştırma çalışırken veya beklerken oluşturulan karşılaştırma `Queued` olarak görünür ve durum mesajı önünde kaç karşılaştırma olduğunu belirtir.
+Aynı modelin karşılaştırmaları tek tek çalışır. Farklı modellerin karşılaştırmaları aynı Worker üzerinde aynı anda, en fazla 8 tane çalışır (sınırı Worker üzerindeki `GPUSTACK_BENCHMARK_MAX_CONCURRENT_PER_WORKER` değiştirir). Aynı modelin başka bir karşılaştırması çalışırken veya beklerken oluşturulan karşılaştırma `Queued` olarak görünür ve durum mesajı o modelin önünde kaç karşılaştırma olduğunu belirtir. Worker sınıra ulaştığında durum mesajı boş bir yer beklendiğini belirtir.
 
 ### ShareGPT İş Yükü Uzunlukları { #sharegpt-workload-lengths }
 

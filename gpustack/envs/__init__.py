@@ -655,6 +655,11 @@ BENCHMARK_DATASET_SHAREGPT_PATH = os.getenv(
 BENCHMARK_REQUEST_TIMEOUT = int(
     os.getenv("GPUSTACK_BENCHMARK_REQUEST_TIMEOUT", 3600)  # 1 hour
 )  # in seconds
+# Benchmarks of different models run side by side on a worker, up to this many
+# at once. Benchmarks of one model always run one after another.
+BENCHMARK_MAX_CONCURRENT_PER_WORKER = max(
+    1, int(os.getenv("GPUSTACK_BENCHMARK_MAX_CONCURRENT_PER_WORKER", 8))
+)
 
 # Usage breakdown configuration
 # Upper bound on the number of buckets a single no-pagination (page=-1)

@@ -33,6 +33,7 @@ from gpustack.utils.process import (
 from gpustack.worker.benchmark import analysis, artifacts
 from gpustack.worker.benchmark.runner import BenchmarkRunner
 from gpustack.client import ClientSet
+from gpustack.envs import BENCHMARK_MAX_CONCURRENT_PER_WORKER
 from gpustack.server.bus import Event, EventType
 from gpustack.worker.schemas.benchmark_runner import (
     GenerativeBenchmarksReport,
@@ -70,6 +71,13 @@ BENCHMARK_TARGET_CHECK_INTERVAL_SECONDS = 15
 # to sit out those, short enough to beat the load generator's own per-request
 # timeout, which is what the run would otherwise wait on.
 BENCHMARK_TARGET_GONE_GRACE_SECONDS = 300
+
+
+class _ActiveRun(NamedTuple):
+    """A started benchmark: the lane it holds and when it started."""
+
+    lane: str
+    started_at: float
 
 
 class CollectedResults(NamedTuple):
@@ -142,8 +150,10 @@ class BenchmarkManager:
     _benchmark_queue: deque
     _queue_lock: asyncio.Lock
     _worker_task: Optional[asyncio.Task]
-    _active_benchmark_id: Optional[int]
-    _active_benchmark_started_at: Optional[float]
+    _active_runs: Dict[int, _ActiveRun]
+    """
+    Benchmarks started on this worker and not yet torn down, by benchmark ID.
+    """
 
     _clientset_getter: Callable[[], ClientSet]
     _worker_id_getter: Callable[[], int]
@@ -182,8 +192,7 @@ class BenchmarkManager:
         # row arms it again.
         self._torn_down_ids = OrderedDict()
         self._worker_task = None
-        self._active_benchmark_id = None
-        self._active_benchmark_started_at = None
+        self._active_runs = {}
         # Per-benchmark: byte offset where the container logs begin (after the
         # provisioning logs the subprocess wrote), and the last snapshot time.
         self._container_log_offset: Dict[int, int] = {}
@@ -283,7 +292,7 @@ class BenchmarkManager:
             # while these two are what lets this worker run anything else. A row
             # stopped by the user is no longer RUNNING, so the state poll will
             # never look at it again and this is the only chance to release
-            # `_active_benchmark_id` — an analysis or a log dump that raised used
+            # its `_active_runs` entry — an analysis or a log dump that raised used
             # to take the whole queue down with it.
             self._stop_benchmark(benchmark)
             self._clear_active_benchmark(benchmark.id)
@@ -299,7 +308,7 @@ class BenchmarkManager:
 
                 patch_dict = {
                     "state": BenchmarkStateEnum.QUEUED,
-                    "state_message": self._queued_message(),
+                    "state_message": self._queued_message(benchmark),
                 }
                 if not await self._update_benchmark_state(benchmark.id, **patch_dict):
                     # Deleted between the PENDING event and this patch. Mark it
@@ -317,36 +326,73 @@ class BenchmarkManager:
                     f"Enqueued benchmark {benchmark.name}(id={benchmark.id}) and set to QUEUED."
                 )
 
-    def _queued_message(self) -> str:
+    def _queued_message(self, benchmark: Benchmark) -> str:
         """Why a queued benchmark waits, naming no other run.
 
-        Benchmarks run one at a time per worker, and the worker may host
-        several organizations' instances, so the message gives a position
-        rather than the benchmarks ahead of it. Call under ``_queue_lock``,
-        after the benchmark was appended.
+        Benchmarks of one model run one after another, so the message counts
+        the runs of the same model ahead of this one. A model belongs to one
+        organization, so that count says nothing about anyone else's. When the
+        model has nothing ahead, the run waits only for a free slot on the
+        worker. Call under ``_queue_lock``, after the benchmark was appended.
         """
-        ahead = len(self._benchmark_queue) - 1
-        if self._active_benchmark_id is not None:
-            ahead += 1
-        if ahead <= 0:
-            return ""
-        return (
-            f"Waiting for {ahead} other benchmark"
-            f"{'' if ahead == 1 else 's'} on this worker to finish; "
-            "benchmarks run one at a time per worker."
+        lane = self._lane_of(benchmark)
+        ahead = sum(
+            1
+            for b in self._benchmark_queue
+            if b.id != benchmark.id and self._lane_of(b) == lane
         )
+        ahead += sum(1 for run in list(self._active_runs.values()) if run.lane == lane)
+        if ahead > 0:
+            return (
+                f"Waiting for {ahead} other benchmark"
+                f"{'' if ahead == 1 else 's'} of this model to finish; "
+                "benchmarks of one model run one at a time."
+            )
+        if len(self._active_runs) >= BENCHMARK_MAX_CONCURRENT_PER_WORKER:
+            return (
+                "Waiting for a free slot on this worker; at most "
+                f"{BENCHMARK_MAX_CONCURRENT_PER_WORKER} benchmarks run at once."
+            )
+        return ""
+
+    @staticmethod
+    def _lane_of(benchmark: Benchmark) -> str:
+        """The lane a benchmark queues in: its model.
+
+        Two runs against one model would load the same instances and skew each
+        other's numbers, so they take turns. Runs against different models use
+        different cards and run side by side.
+        """
+        model_id = getattr(benchmark, "model_id", None)
+        if model_id is not None:
+            return f"model:{model_id}"
+        instance = getattr(benchmark, "model_instance_name", None)
+        return f"instance:{instance or benchmark.id}"
+
+    def _take_next_benchmark(self) -> Optional[Benchmark]:
+        """Remove and return the first queued benchmark that may start now.
+
+        A canceled entry is returned whatever its lane, so the caller drops it.
+        Otherwise the first entry whose model has no run in progress starts,
+        while the worker has a free slot; later entries of a busy model keep
+        their order behind it. Call under ``_queue_lock``.
+        """
+        full = len(self._active_runs) >= BENCHMARK_MAX_CONCURRENT_PER_WORKER
+        busy = {run.lane for run in list(self._active_runs.values())}
+        for i, benchmark in enumerate(self._benchmark_queue):
+            canceled = benchmark.id in self._canceled_ids
+            if canceled or (not full and self._lane_of(benchmark) not in busy):
+                del self._benchmark_queue[i]
+                return benchmark
+        return None
 
     async def _benchmark_queue_worker(self):
         """
         Process benchmarks in the queue.
         """
         while True:
-            benchmark = None
             async with self._queue_lock:
-                if self._active_benchmark_id is not None:
-                    benchmark = None
-                elif self._benchmark_queue:
-                    benchmark = self._benchmark_queue.popleft()
+                benchmark = self._take_next_benchmark()
             if benchmark:
                 if benchmark.id in self._canceled_ids:
                     # Stopped / deleted while it sat in the queue — drop it
@@ -415,7 +461,7 @@ class BenchmarkManager:
             # an id — `_reap_deleted_active_benchmark` — can still name the
             # workload they have to delete. Dropped by `_stop_benchmark`.
             self._benchmark_by_id[benchmark.id] = benchmark
-            self._set_active_benchmark(benchmark.id)
+            self._set_active_benchmark(benchmark)
             patch_dict = {
                 "state": BenchmarkStateEnum.RUNNING,
                 "pid": process.pid,
@@ -425,7 +471,7 @@ class BenchmarkManager:
                 # Deleted while we were starting it. Tear it down here and now:
                 # the state poll lists rows from the server, so this id is absent
                 # from every later tick and nothing else would ever release
-                # `_active_benchmark_id`.
+                # its `_active_runs` entry.
                 logger.info(
                     f"Benchmark {benchmark.name}(id={benchmark.id}) was deleted "
                     "while starting; stopping it again."
@@ -514,9 +560,9 @@ class BenchmarkManager:
         A 404 here is not a failed write, it is the server stating that the
         benchmark no longer exists — the user deleted it, or the workload cleaner
         did. Raising on it aborted whichever caller was mid-teardown, and on the
-        state-poll paths the teardown is what releases `_active_benchmark_id`: a
-        run deleted while RUNNING therefore left this worker with an active id
-        forever, its queue popping nothing while the poll re-entered the same 404
+        state-poll paths the teardown is what releases the run's `_active_runs`
+        entry: a run deleted while RUNNING therefore held its lane forever,
+        that model's queue starting nothing while the poll re-entered the same 404
         every 3 seconds. The worker looked healthy throughout (ready, all GPUs,
         instances running) — only the benchmark queue was dead.
 
@@ -541,8 +587,8 @@ class BenchmarkManager:
         Both teardown steps are guarded, because the internal-state cleanup below
         them — `_clear_active_benchmark` above all — must run either way. A
         container-runtime blip that let `delete_workload` raise would leave
-        `_active_benchmark_id` set, and `_benchmark_queue_worker` would then stop
-        popping ANYTHING, permanently: on the completion path the row is already
+        the run in `_active_runs`, and `_benchmark_queue_worker` would then start
+        nothing more of that model, permanently: on the completion path the row is already
         COMPLETED by this point and `sync_benchmark_state` only polls RUNNING rows,
         so nothing ever revisits it and recovery needs a worker restart. A leaked
         workload is the lesser failure and is at least stated in the log.
@@ -639,17 +685,18 @@ class BenchmarkManager:
         self._reap_deleted_active_benchmark(listed_ids)
 
     def _reap_deleted_active_benchmark(self, listed_ids: Set[int]):
-        """Release the queue when the active run's row has been deleted.
+        """Release the lanes of active runs whose rows have been deleted.
 
-        `_active_benchmark_id` is what serializes runs on this worker: while it
-        is set, `_benchmark_queue_worker` pops nothing. Every way a run ends
+        An entry in `_active_runs` holds its model's lane and one of the
+        worker's slots: while it is there, `_benchmark_queue_worker` starts
+        nothing else of that model. Every way a run ends
         clears it through `_stop_benchmark`, and a delete does too — via the
         DELETED watch event, if that event is seen. It is not always: a watch
         that was disconnected, reconnecting, or replaying when the row was
         deleted never delivers it, and then nothing revisits the run, because
         this poll lists rows FROM the server and a deleted row is absent from
-        every later tick. The worker keeps an active id for a benchmark that no
-        longer exists and its queue is stalled for good, while the worker, its
+        every later tick. The worker keeps an active run for a benchmark that
+        no longer exists and that lane is stalled for good, while the worker, its
         GPUs and its instances all keep reporting healthy.
 
         So ask about it directly — but only when the run is missing from the
@@ -657,10 +704,12 @@ class BenchmarkManager:
         on a definitive 404. A transport error must never look like a deletion,
         or a server blip would tear down a perfectly healthy run.
         """
-        benchmark_id = self._active_benchmark_id
-        if benchmark_id is None or benchmark_id in listed_ids:
-            return
+        for benchmark_id in list(self._active_runs):
+            if benchmark_id not in listed_ids:
+                self._reap_if_deleted(benchmark_id)
 
+    def _reap_if_deleted(self, benchmark_id: int):
+        """Tear down one active run if the server reports its row gone."""
         client = self._clientset.http_client.get_httpx_client()
         try:
             resp = client.get(f"/benchmarks/{benchmark_id}")
@@ -1855,9 +1904,10 @@ class BenchmarkManager:
                 f"Failed to append benchmark log for {benchmark.name}(id={benchmark.id}): {e}"
             )
 
-    def _set_active_benchmark(self, benchmark_id: int):
-        self._active_benchmark_id = benchmark_id
-        self._active_benchmark_started_at = time.time()
+    def _set_active_benchmark(self, benchmark: Benchmark):
+        self._active_runs[benchmark.id] = _ActiveRun(
+            lane=self._lane_of(benchmark), started_at=time.time()
+        )
 
     def _record_teardown(self, benchmark_id: int):
         """Remember that this benchmark's teardown has run.
@@ -1877,19 +1927,16 @@ class BenchmarkManager:
         return benchmark_id in self._torn_down_ids
 
     def _clear_active_benchmark(self, benchmark_id: int):
-        if self._active_benchmark_id == benchmark_id:
-            self._active_benchmark_id = None
-            self._active_benchmark_started_at = None
+        self._active_runs.pop(benchmark_id, None)
 
     def _is_benchmark_timed_out(self, benchmark: Benchmark) -> bool:
         limit = self._config.benchmark_max_duration_seconds
         if not limit:
             return False
-        if self._active_benchmark_id != benchmark.id:
+        run = self._active_runs.get(benchmark.id)
+        if run is None:
             return False
-        if self._active_benchmark_started_at is None:
-            return False
-        return (time.time() - self._active_benchmark_started_at) > limit
+        return (time.time() - run.started_at) > limit
 
     def _maybe_snapshot_logs(self, benchmark: Benchmark):
         """Throttled log snapshot for a running benchmark (see

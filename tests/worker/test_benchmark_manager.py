@@ -851,7 +851,7 @@ class TestQueueCancelGuard:
         mgr._last_partial_sync_at = {}
         mgr._last_target_check_at = {}
         mgr._target_missing_since = {}
-        mgr._active_benchmark_id = None
+        mgr._active_runs = {}
         mgr._is_provisioning = lambda _b: False
         mgr._clear_active_benchmark = lambda _i: None
         return mgr
@@ -877,8 +877,8 @@ class TestQueueCancelGuard:
 
     def test_a_failed_workload_delete_still_frees_the_queue(self, monkeypatch):
         # The wedge this guards against: delete_workload raises, so the cleanup below
-        # it never runs, _active_benchmark_id stays set and the queue worker stops
-        # popping ANYTHING. On the completion path the row is already COMPLETED and
+        # it never runs, the run stays in _active_runs and the queue worker never
+        # starts that model again. On the completion path the row is already COMPLETED and
         # the state poll only scans RUNNING, so nothing revisits it — a worker
         # restart would be the only way out. A leaked workload is the lesser evil.
         monkeypatch.setattr(
@@ -887,7 +887,7 @@ class TestQueueCancelGuard:
         mgr = self._manager()
         cleared = []
         mgr._clear_active_benchmark = lambda i: cleared.append(i)
-        mgr._active_benchmark_id = 1
+        mgr._active_runs = {1: bm._ActiveRun(lane="model:1", started_at=0.0)}
         mgr._benchmark_by_id[1] = SimpleNamespace(id=1, name="a")
         mgr._partial_synced_count[1] = 3
 
@@ -2651,8 +2651,7 @@ class TestTeardownIsIdempotent:
         mgr._last_partial_sync_at = {}
         mgr._last_target_check_at = {}
         mgr._target_missing_since = {}
-        mgr._active_benchmark_id = None
-        mgr._active_benchmark_started_at = None
+        mgr._active_runs = {}
         mgr._is_provisioning = lambda _b: False
         mgr._delete_workload_calls = calls
         return mgr
@@ -3237,13 +3236,14 @@ class TestTargetGoneIsCheckedBeforeTheWorkload:
 class TestADeletedRowDoesNotBlockTheQueue:
     """Deleting a RUNNING benchmark must not stall the worker's whole queue.
 
-    `_active_benchmark_id` is what serializes runs on a worker — while it is
-    set, `_benchmark_queue_worker` pops nothing — so every path that releases it
+    An entry in `_active_runs` holds its model's lane on the worker — while it
+    is there, `_benchmark_queue_worker` starts nothing else of that model — so
+    every path that releases it
     must run regardless of the state patch. Patching a row the user has just
     deleted returns 404; if `raise_for_status` turned that into an exception the
-    teardown underneath it would never run, the active id would stay set
-    forever, the 3-second poll would re-enter the same 404, and every benchmark
-    dispatched to that worker afterwards would sit unstarted while the worker
+    teardown underneath it would never run, the run would hold its lane
+    forever, the 3-second poll would re-enter the same 404, and every later
+    benchmark of that model would sit unstarted while the worker
     still looked `ready`.
     """
 
@@ -3285,8 +3285,7 @@ class TestADeletedRowDoesNotBlockTheQueue:
         mgr._benchmark_by_id = {}
         mgr._container_log_offset = {}
         mgr._last_log_snapshot_at = {}
-        mgr._active_benchmark_id = None
-        mgr._active_benchmark_started_at = None
+        mgr._active_runs = {}
         mgr._is_provisioning = lambda _b: False
         return mgr
 
@@ -3298,7 +3297,7 @@ class TestADeletedRowDoesNotBlockTheQueue:
             bm, "delete_workload", lambda *a, **k: deleted.append("workload")
         )
         mgr = self._mgr()
-        mgr._active_benchmark_id = 255
+        mgr._active_runs = {255: bm._ActiveRun(lane="model:1", started_at=0.0)}
         mgr._finalize_partial_analysis = lambda _b: None
         mgr._dump_benchmark_logs_to_file = lambda _b: None
         mgr._update_benchmark_state_sync = lambda _id, **_kw: False
@@ -3307,7 +3306,7 @@ class TestADeletedRowDoesNotBlockTheQueue:
         mgr._handle_benchmark_failure(benchmark)
 
         assert deleted == ["workload"]
-        assert mgr._active_benchmark_id is None
+        assert not mgr._active_runs
 
     def test_one_bad_row_does_not_abort_the_round(self):
         """The condition that raises lives in the row, not in the round, so an
@@ -3364,56 +3363,56 @@ class TestADeletedRowDoesNotBlockTheQueue:
             bm, "delete_workload", lambda *a, **k: deleted.append("workload")
         )
         mgr = self._mgr_with_get(status_code=404)
-        mgr._active_benchmark_id = 255
+        mgr._active_runs = {255: bm._ActiveRun(lane="model:1", started_at=0.0)}
         mgr._benchmark_by_id[255] = SimpleNamespace(id=255, name="b255", namespace=None)
 
         mgr._reap_deleted_active_benchmark(listed_ids=set())
 
         assert mgr._asked == ["/benchmarks/255"]
         assert deleted == ["workload"]
-        assert mgr._active_benchmark_id is None
+        assert not mgr._active_runs
         assert mgr._is_torn_down(255)
 
     def test_a_row_that_still_exists_is_left_alone(self):
         """Absent from the RUNNING page only means "not RUNNING" — queued,
         just-stopped, mid-transition. None of those are this method's business."""
         mgr = self._mgr_with_get(status_code=200)
-        mgr._active_benchmark_id = 255
+        mgr._active_runs = {255: bm._ActiveRun(lane="model:1", started_at=0.0)}
 
         mgr._reap_deleted_active_benchmark(listed_ids=set())
 
-        assert mgr._active_benchmark_id == 255
+        assert 255 in mgr._active_runs
 
     def test_an_unreachable_server_is_not_a_deletion(self):
         """A failed lookup must never read as a deletion, or a blip would tear
         down a healthy run."""
         mgr = self._mgr_with_get(error=RuntimeError("connection refused"))
-        mgr._active_benchmark_id = 255
+        mgr._active_runs = {255: bm._ActiveRun(lane="model:1", started_at=0.0)}
 
         mgr._reap_deleted_active_benchmark(listed_ids=set())
 
-        assert mgr._active_benchmark_id == 255
+        assert 255 in mgr._active_runs
 
     def test_a_listed_run_costs_no_request(self):
         """The normal case: the active run is in the RUNNING page the poll just
         fetched, so the existence check never fires."""
         mgr = self._mgr_with_get(status_code=404)
-        mgr._active_benchmark_id = 255
+        mgr._active_runs = {255: bm._ActiveRun(lane="model:1", started_at=0.0)}
 
         mgr._reap_deleted_active_benchmark(listed_ids={255})
 
         assert mgr._asked == []
-        assert mgr._active_benchmark_id == 255
+        assert 255 in mgr._active_runs
 
     def test_the_queue_is_released_even_with_nothing_to_tear_down(self):
         """A leaked container is recoverable and stated in the log; a stalled
         queue is neither."""
         mgr = self._mgr_with_get(status_code=404)
-        mgr._active_benchmark_id = 255
+        mgr._active_runs = {255: bm._ActiveRun(lane="model:1", started_at=0.0)}
 
         mgr._reap_deleted_active_benchmark(listed_ids=set())
 
-        assert mgr._active_benchmark_id is None
+        assert not mgr._active_runs
 
     def test_a_user_stop_releases_the_queue_even_if_the_analysis_raises(self):
         """The row is no longer RUNNING, so the poll will never revisit it —
@@ -3421,7 +3420,7 @@ class TestADeletedRowDoesNotBlockTheQueue:
         import asyncio
 
         mgr = self._mgr()
-        mgr._active_benchmark_id = 255
+        mgr._active_runs = {255: bm._ActiveRun(lane="model:1", started_at=0.0)}
         mgr._stop_benchmark = lambda b: mgr._clear_active_benchmark(b.id)
 
         def _boom(_b):
@@ -3433,7 +3432,7 @@ class TestADeletedRowDoesNotBlockTheQueue:
         benchmark = SimpleNamespace(id=255, name="b255", namespace=None)
         asyncio.run(mgr._handle_stop_benchmark_event(benchmark))
 
-        assert mgr._active_benchmark_id is None
+        assert not mgr._active_runs
 
     def test_a_row_deleted_before_it_could_be_queued_is_dropped(self):
         """Deleted between the PENDING event and the QUEUED patch. Marked
@@ -3457,27 +3456,33 @@ class TestADeletedRowDoesNotBlockTheQueue:
         assert 258 in mgr._canceled_ids
 
     @pytest.mark.parametrize(
-        "active, queued_before, expected",
+        "active_models, queued_models, expected",
         [
-            (None, 0, ""),
-            (1, 0, "Waiting for 1 other benchmark on this worker to finish"),
-            (1, 2, "Waiting for 3 other benchmarks on this worker to finish"),
+            ([], [], ""),
+            ([1], [], "Waiting for 1 other benchmark of this model to finish"),
+            ([1], [1, 1], "Waiting for 3 other benchmarks of this model to finish"),
+            ([2], [3, 3], ""),
+            ([2, 3], [1, 2], "Waiting for 1 other benchmark of this model to finish"),
         ],
     )
-    def test_queued_message_gives_a_position_not_other_runs(
-        self, active, queued_before, expected
+    def test_queued_message_counts_only_runs_of_the_same_model(
+        self, active_models, queued_models, expected
     ):
         """A worker may host several organizations' instances: a queued
-        benchmark is told how many runs are ahead, never which."""
+        benchmark is told how many runs of its own model are ahead, never
+        anything about the others."""
         import asyncio
 
         mgr = self._mgr()
         mgr._benchmark_queue = deque(
-            SimpleNamespace(id=900 + i, name=f"secret-{i}", namespace=None)
-            for i in range(queued_before)
+            SimpleNamespace(id=900 + i, name=f"secret-{i}", namespace=None, model_id=m)
+            for i, m in enumerate(queued_models)
         )
         mgr._queue_lock = asyncio.Lock()
-        mgr._active_benchmark_id = active
+        mgr._active_runs = {
+            800 + i: bm._ActiveRun(lane=f"model:{m}", started_at=0.0)
+            for i, m in enumerate(active_models)
+        }
         patches = []
 
         async def _record(_id, **kw):
@@ -3486,10 +3491,105 @@ class TestADeletedRowDoesNotBlockTheQueue:
 
         mgr._update_benchmark_state = _record
 
-        benchmark = SimpleNamespace(id=300, name="b300", namespace=None)
+        benchmark = SimpleNamespace(id=300, name="b300", namespace=None, model_id=1)
         asyncio.run(mgr._enqueue_benchmark(benchmark))
 
         [patch] = patches
         assert patch["state"] == "queued"
         assert patch["state_message"].startswith(expected)
         assert "secret" not in patch["state_message"]
+
+    def test_queued_message_names_the_worker_limit_when_full(self, monkeypatch):
+        import asyncio
+
+        monkeypatch.setattr(bm, "BENCHMARK_MAX_CONCURRENT_PER_WORKER", 2)
+        mgr = self._mgr()
+        mgr._benchmark_queue = deque()
+        mgr._queue_lock = asyncio.Lock()
+        mgr._active_runs = {
+            800: bm._ActiveRun(lane="model:2", started_at=0.0),
+            801: bm._ActiveRun(lane="model:3", started_at=0.0),
+        }
+        patches = []
+
+        async def _record(_id, **kw):
+            patches.append(kw)
+            return True
+
+        mgr._update_benchmark_state = _record
+
+        benchmark = SimpleNamespace(id=300, name="b300", namespace=None, model_id=1)
+        asyncio.run(mgr._enqueue_benchmark(benchmark))
+
+        assert patches[0]["state_message"].startswith(
+            "Waiting for a free slot on this worker; at most 2"
+        )
+
+
+def _queued(id, model_id):
+    return SimpleNamespace(id=id, name=f"b{id}", namespace=None, model_id=model_id)
+
+
+class TestBenchmarksOfDifferentModelsRunSideBySide:
+    """Runs of one model take turns; runs of different models share the worker,
+    up to the per-worker limit, so one organization's long run does not hold up
+    another's."""
+
+    def _mgr(self, active=()):
+        mgr = object.__new__(BenchmarkManager)
+        mgr._benchmark_queue = deque()
+        mgr._canceled_ids = set()
+        mgr._active_runs = {
+            800 + i: bm._ActiveRun(lane=f"model:{m}", started_at=0.0)
+            for i, m in enumerate(active)
+        }
+        return mgr
+
+    def test_another_model_starts_while_one_runs(self):
+        mgr = self._mgr(active=[1])
+        mgr._benchmark_queue.extend([_queued(1, 1), _queued(2, 2)])
+
+        assert mgr._take_next_benchmark().id == 2
+        assert [b.id for b in mgr._benchmark_queue] == [1]
+
+    def test_runs_of_one_model_wait_in_order(self):
+        mgr = self._mgr(active=[1])
+        mgr._benchmark_queue.extend([_queued(1, 1), _queued(2, 1)])
+
+        assert mgr._take_next_benchmark() is None
+        mgr._active_runs.clear()
+        assert mgr._take_next_benchmark().id == 1
+        assert [b.id for b in mgr._benchmark_queue] == [2]
+
+    def test_nothing_starts_once_the_worker_is_full(self, monkeypatch):
+        monkeypatch.setattr(bm, "BENCHMARK_MAX_CONCURRENT_PER_WORKER", 2)
+        mgr = self._mgr(active=[1, 2])
+        mgr._benchmark_queue.append(_queued(3, 3))
+
+        assert mgr._take_next_benchmark() is None
+
+    def test_a_canceled_entry_is_handed_out_to_be_dropped(self, monkeypatch):
+        monkeypatch.setattr(bm, "BENCHMARK_MAX_CONCURRENT_PER_WORKER", 1)
+        mgr = self._mgr(active=[1])
+        mgr._benchmark_queue.extend([_queued(1, 1), _queued(2, 2)])
+        mgr._canceled_ids.add(1)
+
+        assert mgr._take_next_benchmark().id == 1
+
+    def test_the_lane_falls_back_to_the_instance(self):
+        lane = BenchmarkManager._lane_of(
+            SimpleNamespace(id=5, model_id=None, model_instance_name="m-abc")
+        )
+        assert lane == "instance:m-abc"
+
+    def test_each_active_run_has_its_own_timeout(self):
+        mgr = self._mgr()
+        mgr._config = SimpleNamespace(benchmark_max_duration_seconds=60)
+        mgr._active_runs = {
+            1: bm._ActiveRun(lane="model:1", started_at=time.time() - 120),
+            2: bm._ActiveRun(lane="model:2", started_at=time.time()),
+        }
+
+        assert mgr._is_benchmark_timed_out(SimpleNamespace(id=1))
+        assert not mgr._is_benchmark_timed_out(SimpleNamespace(id=2))
+        assert not mgr._is_benchmark_timed_out(SimpleNamespace(id=3))

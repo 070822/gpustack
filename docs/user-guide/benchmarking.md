@@ -38,7 +38,7 @@ use a changed URL. Progress reporting keeps the worker's management address.
 3. Select an instance and fill in the configurations.
 4. Click the `Save` button.
 
-Benchmarks run one at a time on each worker. A benchmark created while another one is running or waiting on the same worker shows `Queued`, and its status message says how many benchmarks are ahead of it.
+Benchmarks of the same model run one at a time. Benchmarks of different models run side by side on a worker, up to 8 at once (`GPUSTACK_BENCHMARK_MAX_CONCURRENT_PER_WORKER` on the worker changes the limit). A benchmark created while another benchmark of the same model is running or waiting shows `Queued`, and its status message says how many benchmarks of that model are ahead of it. When the worker is already running its limit, the status message says it is waiting for a free slot.
 
 ### ShareGPT workload lengths
 
