@@ -600,7 +600,7 @@ class MessageServerHandler:
 
         if self._callback_on_connect:
             await self._safe_callback(self._callback_on_connect, None, client_info)
-        await self.handle_client(websocket, client_id, generation)
+        await self.handle_client(websocket, client_id, generation, connection_manager)
 
     async def handle_server_federation(
         self,
@@ -643,9 +643,22 @@ class MessageServerHandler:
         await self.handle_peer(websocket, server_info.server_id)
 
     async def handle_client(
-        self, websocket: WebSocket, client_id: uuid.UUID, generation: int
+        self,
+        websocket: WebSocket,
+        client_id: uuid.UUID,
+        generation: int,
+        connection_manager: Optional[ConnectionManager] = None,
     ):
-        """Handle a client connection"""
+        """Handle a client connection.
+
+        ``connection_manager`` is the manager registered for this connection.
+        When the connection ends, its open sessions are closed so their readers
+        fail at once instead of waiting out a read timeout. The client's
+        registration is removed only while it still belongs to this connection:
+        a worker whose link drops can reconnect before the server notices the
+        old socket is gone, and the late cleanup of the old connection must not
+        remove the routes of the new one.
+        """
         try:
             while True:
                 try:
@@ -683,29 +696,50 @@ class MessageServerHandler:
         except Exception as e:
             logger.debug(f"[Server] Client error: {e}")
         finally:
-            # Get client info before removing
-            client_info = self.client_registry.get(client_id)
-            cidr_list = client_info.cidrs if client_info else []
-            socket_list = client_info.unix_sockets if client_info else []
+            if connection_manager is not None:
+                await connection_manager.close_all()
+            if self._is_superseded(client_id, connection_manager):
+                logger.debug(
+                    f"[Server] Client {client_id} already reconnected; "
+                    "keeping the newer registration"
+                )
+            else:
+                await self._unregister_client(client_id, generation)
 
-            if client_id and client_id in self.client_registry:
-                self._cidr_registry.remove_client(client_id)
-                del self.client_registry[client_id]
-            if client_id and client_id in self.connection_managers:
-                del self.connection_managers[client_id]
+    def _is_superseded(
+        self,
+        client_id: uuid.UUID,
+        connection_manager: Optional[ConnectionManager],
+    ) -> bool:
+        """Whether a newer connection of the client has replaced this one."""
+        if connection_manager is None:
+            return False
+        current = self.connection_managers.get(client_id)
+        return current is not None and current is not connection_manager
 
-            # Broadcast client disconnection to peers
-            await self.broadcast_client_update(
-                "remove", client_id, cidr_list, socket_list
+    async def _unregister_client(self, client_id: uuid.UUID, generation: int):
+        """Remove a disconnected client's routes and tell peers and callbacks."""
+        # Get client info before removing
+        client_info = self.client_registry.get(client_id)
+        cidr_list = client_info.cidrs if client_info else []
+        socket_list = client_info.unix_sockets if client_info else []
+
+        if client_id and client_id in self.client_registry:
+            self._cidr_registry.remove_client(client_id)
+            del self.client_registry[client_id]
+        if client_id and client_id in self.connection_managers:
+            del self.connection_managers[client_id]
+
+        # Broadcast client disconnection to peers
+        await self.broadcast_client_update("remove", client_id, cidr_list, socket_list)
+
+        # Call disconnect callback (filtered by generation to avoid stale callbacks)
+        if self._callback_on_disconnect:
+            await self._safe_disconnect_callback(
+                self._callback_on_disconnect, client_info, generation
             )
 
-            # Call disconnect callback (filtered by generation to avoid stale callbacks)
-            if self._callback_on_disconnect:
-                await self._safe_disconnect_callback(
-                    self._callback_on_disconnect, client_info, generation
-                )
-
-            logger.debug(f"[Server] Client disconnected: {client_id}")
+        logger.debug(f"[Server] Client disconnected: {client_id}")
 
 
 def handler_getter(websocket: WebSocket) -> MessageServerHandler:
